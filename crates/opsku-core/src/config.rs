@@ -16,6 +16,8 @@ const FORBIDDEN_PLACEHOLDERS: &[&str] = &[
 pub enum ConfigError {
     #[error("OPSKU_SIGNING_KEY is required (minimum 32 non-placeholder characters)")]
     MissingOrWeakSigningKey,
+    #[error("OPSKU_ADMIN_TOKEN is required (minimum 24 non-placeholder characters)")]
+    MissingOrWeakAdminToken,
     #[error("invalid OPSKU_BIND_ADDR: {0}")]
     InvalidBindAddr(String),
     #[error("refusing non-loopback bind {0} without OPSKU_ALLOW_PUBLIC_BIND=true")]
@@ -27,6 +29,16 @@ pub struct CoreConfig {
     pub bind_addr: SocketAddr,
     pub database_url: String,
     pub signing_key: String,
+    pub admin_token: String,
+}
+
+fn validate_secret(raw: Option<String>, min_len: usize) -> Option<String> {
+    let val = raw.map(|v| v.trim().to_string()).filter(|v| v.len() >= min_len)?;
+    let lower = val.to_ascii_lowercase();
+    if FORBIDDEN_PLACEHOLDERS.iter().any(|bad| lower.contains(bad)) {
+        return None;
+    }
+    Some(val)
 }
 
 impl CoreConfig {
@@ -38,15 +50,10 @@ impl CoreConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let signing_key = lookup("OPSKU_SIGNING_KEY")
-            .map(|v| v.trim().to_string())
-            .filter(|v| v.len() >= 32)
+        let signing_key = validate_secret(lookup("OPSKU_SIGNING_KEY"), 32)
             .ok_or(ConfigError::MissingOrWeakSigningKey)?;
-
-        let lower = signing_key.to_ascii_lowercase();
-        if FORBIDDEN_PLACEHOLDERS.iter().any(|bad| lower.contains(bad)) {
-            return Err(ConfigError::MissingOrWeakSigningKey);
-        }
+        let admin_token = validate_secret(lookup("OPSKU_ADMIN_TOKEN"), 24)
+            .ok_or(ConfigError::MissingOrWeakAdminToken)?;
 
         let bind_raw = lookup("OPSKU_BIND_ADDR").unwrap_or_else(|| "127.0.0.1:8090".to_string());
         let bind_addr: SocketAddr = bind_raw
@@ -69,6 +76,7 @@ impl CoreConfig {
             bind_addr,
             database_url,
             signing_key,
+            admin_token,
         })
     }
 }
@@ -77,6 +85,9 @@ impl CoreConfig {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    const STRONG_KEY: &str = "k9X2pQ7mW4vR8nL1zT6bF3yH5cJ0dS9uA2eM";
+    const STRONG_TOKEN: &str = "adm_9xP2mV7qR4tN8wK1zB6cF3yH";
 
     fn load(pairs: &[(&str, &str)]) -> Result<CoreConfig, ConfigError> {
         let map: HashMap<String, String> = pairs
@@ -87,38 +98,40 @@ mod tests {
     }
 
     #[test]
-    fn refuses_missing_short_or_placeholder_signing_key() {
+    fn refuses_missing_short_or_placeholder_secrets() {
         assert!(matches!(
             load(&[]),
             Err(ConfigError::MissingOrWeakSigningKey)
         ));
         assert!(matches!(
-            load(&[("OPSKU_SIGNING_KEY", "too-short")]),
+            load(&[("OPSKU_SIGNING_KEY", "please-changeme-in-production-1234567890")]),
             Err(ConfigError::MissingOrWeakSigningKey)
         ));
         assert!(matches!(
-            load(&[(
-                "OPSKU_SIGNING_KEY",
-                "please-changeme-in-production-1234567890"
-            )]),
-            Err(ConfigError::MissingOrWeakSigningKey)
+            load(&[("OPSKU_SIGNING_KEY", STRONG_KEY)]),
+            Err(ConfigError::MissingOrWeakAdminToken)
         ));
     }
 
     #[test]
     fn defaults_to_loopback_and_blocks_public_bind_without_opt_in() {
-        let strong = "k9X2pQ7mW4vR8nL1zT6bF3yH5cJ0dS9uA2eM";
-        let cfg = load(&[("OPSKU_SIGNING_KEY", strong)]).expect("loopback default");
+        let cfg = load(&[
+            ("OPSKU_SIGNING_KEY", STRONG_KEY),
+            ("OPSKU_ADMIN_TOKEN", STRONG_TOKEN),
+        ])
+        .expect("loopback default");
         assert!(cfg.bind_addr.ip().is_loopback());
 
         let err = load(&[
-            ("OPSKU_SIGNING_KEY", strong),
+            ("OPSKU_SIGNING_KEY", STRONG_KEY),
+            ("OPSKU_ADMIN_TOKEN", STRONG_TOKEN),
             ("OPSKU_BIND_ADDR", "0.0.0.0:8090"),
         ]);
         assert!(matches!(err, Err(ConfigError::PublicBindNotAllowed(_))));
 
         let ok = load(&[
-            ("OPSKU_SIGNING_KEY", strong),
+            ("OPSKU_SIGNING_KEY", STRONG_KEY),
+            ("OPSKU_ADMIN_TOKEN", STRONG_TOKEN),
             ("OPSKU_BIND_ADDR", "0.0.0.0:8090"),
             ("OPSKU_ALLOW_PUBLIC_BIND", "true"),
         ])

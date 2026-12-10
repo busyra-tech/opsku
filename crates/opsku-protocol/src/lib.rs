@@ -9,6 +9,7 @@ use uuid::Uuid;
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const MAX_AUTH_SKEW_SECS: i64 = 30;
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub const MAX_LOG_TAIL_LINES: u32 = 500;
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -76,6 +77,17 @@ impl Envelope {
             payload,
         }
     }
+
+    pub fn reply(req_id: Uuid, msg_type: impl Into<String>, payload: serde_json::Value) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            kind: FrameKind::Res,
+            id: req_id,
+            ts: Utc::now(),
+            msg_type: msg_type.into(),
+            payload,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,10 +145,105 @@ pub struct MetricsTick {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub idempotency_key: String,
+    pub actor: String,
+    #[serde(default = "default_rpc_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+fn default_rpc_timeout_ms() -> u64 {
+    15_000
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: ErrorCode,
     pub message: String,
     pub retryable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+impl RpcResponse {
+    pub fn success(data: serde_json::Value) -> Self {
+        Self {
+            ok: true,
+            data: Some(data),
+            error: None,
+        }
+    }
+
+    pub fn failure(code: ErrorCode, message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            ok: false,
+            data: None,
+            error: Some(RpcError {
+                code,
+                message: message.into(),
+                retryable,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SvcActionParams {
+    pub unit: String,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockerActionParams {
+    pub container: String,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockerLogsParams {
+    pub container: String,
+    #[serde(default = "default_log_tail")]
+    pub tail: u32,
+}
+
+fn default_log_tail() -> u32 {
+    100
+}
+
+pub fn is_valid_safe_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+pub fn is_destructive_rpc(method: &str, params: &serde_json::Value) -> bool {
+    match method {
+        "svc.action" => matches!(
+            params.get("action").and_then(|v| v.as_str()),
+            Some("stop" | "restart")
+        ),
+        "docker.action" => matches!(
+            params.get("action").and_then(|v| v.as_str()),
+            Some("stop" | "restart" | "remove")
+        ),
+        "docker.compose_down" | "fw.apply" => true,
+        _ => false,
+    }
 }
 
 pub fn sha256_hex(input: &[u8]) -> String {
@@ -218,13 +325,20 @@ mod tests {
         let sig = sign_challenge(&sk, &nonce, node_id, now).expect("sign");
         verify_challenge(&pk_b64, &nonce, node_id, now, now + 5, &sig).expect("valid");
 
-        // Wrong node_id must fail
         let err = verify_challenge(&pk_b64, &nonce, Uuid::new_v4(), now, now, &sig);
         assert!(matches!(err, Err(ProtocolError::SignatureMismatch)));
 
-        // Expired timestamp skew must fail
         let err = verify_challenge(&pk_b64, &nonce, node_id, now - 60, now, &sig);
         assert!(matches!(err, Err(ProtocolError::TimestampSkew)));
+    }
+
+    #[test]
+    fn safe_name_rejects_flags_and_shell_metacharacters() {
+        assert!(is_valid_safe_name("nginx.service"));
+        assert!(is_valid_safe_name("opsku-agent@1.service"));
+        assert!(!is_valid_safe_name("-rf"));
+        assert!(!is_valid_safe_name("nginx;rm -rf /"));
+        assert!(!is_valid_safe_name("../etc/passwd"));
     }
 
     #[test]

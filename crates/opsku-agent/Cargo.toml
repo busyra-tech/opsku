@@ -11,6 +11,7 @@ ed25519-dalek.workspace = true
 futures-util.workspace = true
 opsku-protocol = { path = "../opsku-protocol" }
 rand.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sysinfo.workspace = true

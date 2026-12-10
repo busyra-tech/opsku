@@ -19,7 +19,7 @@ async fn main() {
         .await
         .expect("failed to initialize opsku-core database");
 
-    let app = build_router(AppState { db });
+    let app = build_router(AppState::new(db, cfg.admin_token));
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr)
         .await
         .expect("failed to bind listener");

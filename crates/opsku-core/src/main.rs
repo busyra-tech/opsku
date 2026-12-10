@@ -1,4 +1,4 @@
-use opsku_core::{AppState, build_router, config::CoreConfig, init_db};
+use opsku_core::{AppState, build_router, config::CoreConfig, init_db, spawn_backup_scheduler};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -19,7 +19,9 @@ async fn main() {
         .await
         .expect("failed to initialize opsku-core database");
 
-    let app = build_router(AppState::new(db, cfg.admin_token));
+    let state = AppState::new(db, cfg.admin_token);
+    spawn_backup_scheduler(state.clone());
+    let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr)
         .await
         .expect("failed to bind listener");

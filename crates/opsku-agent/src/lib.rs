@@ -1,14 +1,17 @@
+pub mod s3;
+pub mod streams;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use opsku_protocol::{
-    AgentHello, AuthChallenge, AuthProve, BackupEngine, BackupRunParams, Capability,
-    ComposeApplyParams, ComposeLintParams, DiskUsage, DockerActionParams, DockerLogsParams,
-    EnrollRequest, EnrollResponse, Envelope, ErrorCode, FrameKind, FwAllowTempParams,
-    FwRevokeParams, MAX_LOG_TAIL_LINES, MetricsTick, RpcRequest, RpcResponse, SafePullParams,
-    SelfUpdateParams, SvcActionParams, is_valid_image_ref, is_valid_safe_name, is_valid_sha256_hex,
-    lint_compose_yaml, render_nft_whitelist_rules, sha256_hex, sign_challenge,
+    AgentHello, AuthChallenge, AuthProve, BackupEngine, BackupRestoreParams, BackupRunParams,
+    Capability, ComposeApplyParams, ComposeLintParams, DiskUsage, DockerActionParams,
+    DockerLogsParams, EnrollRequest, EnrollResponse, Envelope, ErrorCode, FrameKind,
+    FwAllowTempParams, FwRevokeParams, MAX_LOG_TAIL_LINES, MetricsTick, RpcRequest, RpcResponse,
+    SafePullParams, SelfUpdateParams, SvcActionParams, is_valid_image_ref, is_valid_safe_name,
+    is_valid_sha256_hex, lint_compose_yaml, render_nft_whitelist_rules, sha256_hex, sign_challenge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -626,11 +629,223 @@ async fn handle_backup_run(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
         }
     };
     let digest = sha256_hex(&bytes);
+    let size = bytes.len();
+    let mut s3_meta = serde_json::Value::Null;
+    if let Some(ref s3_cfg) = p.s3 {
+        let obj_name = archive_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup.gz");
+        match s3::upload_object(s3_cfg, obj_name, bytes).await {
+            Ok((key, etag)) => {
+                s3_meta = json!({ "bucket": s3_cfg.bucket, "key": key, "etag": etag });
+            }
+            Err(msg) => {
+                return RpcResponse::failure(
+                    ErrorCode::InternalError,
+                    format!("backup created locally ({archive_s}) but S3 upload failed: {msg}"),
+                    true,
+                );
+            }
+        }
+    }
     RpcResponse::success(json!({
         "archive_path": archive_s,
-        "bytes": bytes.len(),
+        "bytes": size,
         "sha256": digest,
         "gzip_verified": true,
+        "s3": s3_meta,
+    }))
+}
+
+async fn handle_backup_restore(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
+    if let Err((code, e)) = cfg.ensure_capability(Capability::Ops) {
+        return RpcResponse::failure(code, e.to_string(), false);
+    }
+    let Ok(p) = serde_json::from_value::<BackupRestoreParams>(req.params) else {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "expected BackupRestoreParams",
+            false,
+        );
+    };
+    if !is_valid_sha256_hex(&p.expected_sha256) {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "expected_sha256 must be 64 hex characters",
+            false,
+        );
+    }
+    let safe_archive = match safe_resolve_under(
+        Path::new(&p.archive_path),
+        std::slice::from_ref(&cfg.backup_root),
+    ) {
+        Ok(a) => a,
+        Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
+    };
+    let archive_s = safe_archive.to_string_lossy().to_string();
+
+    // Verify integrity + SHA-256 BEFORE touching target
+    if let Err(e) = run_cmd("gzip", &["-t", &archive_s]).await {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            format!("archive failed gzip -t: {:?}", e.error),
+            false,
+        );
+    }
+    let bytes = match std::fs::read(&safe_archive) {
+        Ok(b) if !b.is_empty() => b,
+        _ => {
+            return RpcResponse::failure(
+                ErrorCode::ValidationFailed,
+                "archive is empty or unreadable",
+                false,
+            );
+        }
+    };
+    let actual_sha = sha256_hex(&bytes);
+    if !actual_sha.eq_ignore_ascii_case(&p.expected_sha256) {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            format!(
+                "archive SHA-256 mismatch before restore: expected {}, got {actual_sha}",
+                p.expected_sha256
+            ),
+            false,
+        );
+    }
+
+    if req.dry_run {
+        return RpcResponse::success(json!({
+            "dry_run": true,
+            "archive_verified": true,
+            "sha256": actual_sha,
+            "pre_restore_snapshot": p.pre_restore_snapshot,
+        }));
+    }
+
+    let mut pre_snapshot_path: Option<String> = None;
+    match p.engine {
+        BackupEngine::Directory => {
+            let safe_target = match safe_resolve_under(Path::new(&p.target), &cfg.allowed_roots) {
+                Ok(t) => t,
+                Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
+            };
+            let parent = safe_target.parent().unwrap_or(Path::new("/"));
+            let leaf = match safe_target.file_name().and_then(|n| n.to_str()) {
+                Some(l) => l,
+                None => {
+                    return RpcResponse::failure(
+                        ErrorCode::ValidationFailed,
+                        "invalid target directory",
+                        false,
+                    );
+                }
+            };
+            if p.pre_restore_snapshot && safe_target.exists() {
+                let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+                let snap = cfg.backup_root.join(format!("pre-restore-{stamp}.tar.gz"));
+                let snap_s = snap.to_string_lossy().to_string();
+                let parent_s = parent.to_string_lossy().to_string();
+                if let Err(e) = run_cmd("tar", &["-czf", &snap_s, "-C", &parent_s, leaf]).await {
+                    return e;
+                }
+                if let Err(e) = run_cmd("gzip", &["-t", &snap_s]).await {
+                    return e;
+                }
+                pre_snapshot_path = Some(snap_s);
+            }
+            let parent_s = parent.to_string_lossy().to_string();
+            if let Err(e) = run_cmd("tar", &["-xzf", &archive_s, "-C", &parent_s]).await {
+                return e;
+            }
+        }
+        BackupEngine::Postgres | BackupEngine::Mysql => {
+            let (Some(db), Some(user)) = (p.database.as_deref(), p.user.as_deref()) else {
+                return RpcResponse::failure(
+                    ErrorCode::ValidationFailed,
+                    "database and user required for SQL restore",
+                    false,
+                );
+            };
+            if !is_valid_safe_name(&p.target)
+                || !is_valid_safe_name(db)
+                || !is_valid_safe_name(user)
+            {
+                return RpcResponse::failure(
+                    ErrorCode::ValidationFailed,
+                    "invalid container, database, or user name",
+                    false,
+                );
+            }
+            if !Path::new("/var/run/docker.sock").exists() {
+                return RpcResponse::failure(
+                    ErrorCode::ModuleUnavailable,
+                    "docker socket not detected on this host",
+                    false,
+                );
+            }
+            let sql_bytes = match Command::new("gzip")
+                .args(["-dc", &archive_s])
+                .output()
+                .await
+            {
+                Ok(o) if o.status.success() => o.stdout,
+                _ => {
+                    return RpcResponse::failure(
+                        ErrorCode::InternalError,
+                        "gzip decompression failed",
+                        false,
+                    );
+                }
+            };
+            let restore_args: Vec<&str> = match p.engine {
+                BackupEngine::Postgres => vec!["exec", "-i", &p.target, "psql", "-U", user, db],
+                BackupEngine::Mysql => vec!["exec", "-i", &p.target, "mysql", "-u", user, db],
+                BackupEngine::Directory => unreachable!(),
+            };
+            let mut child = match Command::new("docker")
+                .args(&restore_args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    return RpcResponse::failure(ErrorCode::InternalError, e.to_string(), false);
+                }
+            };
+            if let Some(mut stdin) = child.stdin.take()
+                && stdin.write_all(&sql_bytes).await.is_err()
+            {
+                return RpcResponse::failure(
+                    ErrorCode::InternalError,
+                    "failed piping SQL dump to container",
+                    false,
+                );
+            }
+            match child.wait_with_output().await {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    return RpcResponse::failure(
+                        ErrorCode::InternalError,
+                        String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                        false,
+                    );
+                }
+                Err(e) => {
+                    return RpcResponse::failure(ErrorCode::InternalError, e.to_string(), false);
+                }
+            }
+        }
+    }
+
+    RpcResponse::success(json!({
+        "restored": true,
+        "archive_path": archive_s,
+        "sha256": actual_sha,
+        "pre_restore_snapshot": pre_snapshot_path,
     }))
 }
 
@@ -1168,6 +1383,7 @@ pub async fn dispatch_rpc(
         "docker.compose_lint" => handle_compose_lint(cfg, req).await,
         "docker.safe_pull" => handle_safe_pull(cfg, req).await,
         "backup.run" => handle_backup_run(cfg, req).await,
+        "backup.restore" => handle_backup_restore(cfg, req).await,
         "agent.self_update" => handle_self_update(cfg, req).await,
         "fw.allow_temp" => handle_fw_allow_temp(cfg, req).await,
         "fw.revoke" => handle_fw_revoke(cfg, req).await,
@@ -1254,10 +1470,12 @@ pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), 
     .await
     .map_err(|e| AgentError::Ws(e.to_string()))?;
 
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Envelope>(128);
+    let mut stream_mgr = streams::StreamManager::default();
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
         cfg.metrics_interval_secs.max(1),
     ));
-    loop {
+    let session_res: Result<(), AgentError> = loop {
         tokio::select! {
             _ = ticker.tick() => {
                 let tick_env = Envelope::new(
@@ -1265,44 +1483,57 @@ pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), 
                     "metrics.tick",
                     serde_json::to_value(collect_metrics()).expect("serialize"),
                 );
-                ws.send(Message::Text(serde_json::to_string(&tick_env).expect("serialize").into()))
-                    .await
-                    .map_err(|e| AgentError::Ws(e.to_string()))?;
+                if let Err(e) = ws.send(Message::Text(serde_json::to_string(&tick_env).expect("serialize").into())).await {
+                    break Err(AgentError::Ws(e.to_string()));
+                }
+            }
+            Some(out_env) = out_rx.recv() => {
+                let txt = serde_json::to_string(&out_env).expect("serialize stream");
+                if let Err(e) = ws.send(Message::Text(txt.into())).await {
+                    break Err(AgentError::Ws(e.to_string()));
+                }
             }
             incoming = ws.next() => {
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
-                        if let Ok(req_env) = serde_json::from_str::<Envelope>(&txt)
-                            && req_env.kind == FrameKind::Req
-                        {
-                            let resp = match serde_json::from_value::<RpcRequest>(req_env.payload) {
-                                Ok(rpc_req) => dispatch_rpc(cfg, &rt, &req_env.msg_type, rpc_req).await,
-                                Err(e) => RpcResponse::failure(
-                                    ErrorCode::ValidationFailed,
-                                    format!("invalid rpc request payload: {e}"),
-                                    false,
-                                ),
-                            };
-                            let reply_env = Envelope::reply(
-                                req_env.id,
-                                req_env.msg_type,
-                                serde_json::to_value(resp).expect("serialize rpc res"),
-                            );
-                            ws.send(Message::Text(
-                                serde_json::to_string(&reply_env).expect("serialize").into(),
-                            ))
-                            .await
-                            .map_err(|e| AgentError::Ws(e.to_string()))?;
+                        if let Ok(in_env) = serde_json::from_str::<Envelope>(&txt) {
+                            match in_env.kind {
+                                FrameKind::Req => {
+                                    let resp = match serde_json::from_value::<RpcRequest>(in_env.payload) {
+                                        Ok(rpc_req) => dispatch_rpc(cfg, &rt, &in_env.msg_type, rpc_req).await,
+                                        Err(e) => RpcResponse::failure(
+                                            ErrorCode::ValidationFailed,
+                                            format!("invalid rpc request payload: {e}"),
+                                            false,
+                                        ),
+                                    };
+                                    let reply_env = Envelope::reply(
+                                        in_env.id,
+                                        in_env.msg_type,
+                                        serde_json::to_value(resp).expect("serialize rpc res"),
+                                    );
+                                    if let Err(e) = ws.send(Message::Text(
+                                        serde_json::to_string(&reply_env).expect("serialize").into(),
+                                    )).await {
+                                        break Err(AgentError::Ws(e.to_string()));
+                                    }
+                                }
+                                FrameKind::Stream => {
+                                    stream_mgr.handle_stream_frame(cfg, in_env, &out_tx).await;
+                                }
+                                _ => {}
+                            }
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Err(e)) => return Err(AgentError::Ws(e.to_string())),
+                    Some(Ok(Message::Close(_))) | None => break Ok(()),
+                    Some(Err(e)) => break Err(AgentError::Ws(e.to_string())),
                     _ => {}
                 }
             }
         }
-    }
-    Ok(())
+    };
+    stream_mgr.shutdown_all();
+    session_res
 }
 
 #[cfg(test)]
@@ -1571,6 +1802,102 @@ node_id = '{}'
         )
         .await;
         assert_eq!(bad.error.unwrap().code, ErrorCode::ValidationFailed);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn backup_restore_verifies_sha256_takes_pre_snapshot_and_restores_data() {
+        let base = std::env::temp_dir().join(format!("opsku-restore-{}", Uuid::new_v4()));
+        let data_dir = base.join("app-data");
+        let backup_root = base.join("backups");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let file = data_dir.join("config.txt");
+        std::fs::write(&file, "original-v1").unwrap();
+
+        let cfg = test_cfg(
+            vec![Capability::Observe, Capability::Ops],
+            base.clone(),
+            backup_root.clone(),
+        );
+        let rt = AgentRuntime::default();
+
+        let bak = dispatch_rpc(
+            &cfg,
+            &rt,
+            "backup.run",
+            RpcRequest {
+                idempotency_key: "r-bak-1".into(),
+                actor: "admin".into(),
+                timeout_ms: 10_000,
+                dry_run: false,
+                approval_id: None,
+                params: json!({
+                    "engine": "directory",
+                    "target": data_dir.to_string_lossy(),
+                    "output_dir": backup_root.to_string_lossy()
+                }),
+            },
+        )
+        .await;
+        assert!(bak.ok);
+        let bak_data = bak.data.unwrap();
+        let archive = bak_data["archive_path"].as_str().unwrap().to_string();
+        let sha = bak_data["sha256"].as_str().unwrap().to_string();
+
+        // Corrupt/mutate live file
+        std::fs::write(&file, "broken-v2").unwrap();
+
+        // Wrong SHA-256 must fail BEFORE touching file
+        let wrong_sha = dispatch_rpc(
+            &cfg,
+            &rt,
+            "backup.restore",
+            RpcRequest {
+                idempotency_key: "r-bad-1".into(),
+                actor: "admin".into(),
+                timeout_ms: 10_000,
+                dry_run: false,
+                approval_id: Some("apr-1".into()),
+                params: json!({
+                    "engine": "directory",
+                    "archive_path": archive,
+                    "expected_sha256": sha256_hex(b"tampered"),
+                    "target": data_dir.to_string_lossy(),
+                    "pre_restore_snapshot": true
+                }),
+            },
+        )
+        .await;
+        assert_eq!(wrong_sha.error.unwrap().code, ErrorCode::ValidationFailed);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "broken-v2");
+
+        // Valid SHA-256 restores original-v1 and creates verified pre-restore snapshot
+        let ok = dispatch_rpc(
+            &cfg,
+            &rt,
+            "backup.restore",
+            RpcRequest {
+                idempotency_key: "r-ok-1".into(),
+                actor: "admin".into(),
+                timeout_ms: 10_000,
+                dry_run: false,
+                approval_id: Some("apr-1".into()),
+                params: json!({
+                    "engine": "directory",
+                    "archive_path": archive,
+                    "expected_sha256": sha,
+                    "target": data_dir.to_string_lossy(),
+                    "pre_restore_snapshot": true
+                }),
+            },
+        )
+        .await;
+        assert!(ok.ok, "restore failed: {:?}", ok.error);
+        let ok_data = ok.data.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original-v1");
+        let snap = PathBuf::from(ok_data["pre_restore_snapshot"].as_str().unwrap());
+        assert!(snap.exists());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -291,3 +291,150 @@ async fn full_enroll_ws_rpc_capability_prod_guard_and_backup_e2e() {
     server.abort();
     let _ = std::fs::remove_dir_all(&work_dir);
 }
+
+#[tokio::test]
+async fn pty_terminal_denied_without_shell_and_executes_when_opted_in() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    use futures_util::{SinkExt, StreamExt};
+    use opsku_protocol::{Envelope, FrameKind, TermData};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let db = init_db("sqlite::memory:").await.expect("init db");
+    let state = AppState::new(db.clone(), ADMIN_TOKEN.into());
+    let app = build_router(state);
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/nodes")
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"name":"pty-node","env":"dev"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let created: serde_json::Value =
+        serde_json::from_slice(&create_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let node_id = Uuid::parse_str(created["node_id"].as_str().unwrap()).unwrap();
+    let enroll_token = created["enrollment_token"].as_str().unwrap().to_string();
+
+    // Also verify backup schedule API CRUD
+    let sched_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/backups/schedules")
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "node_id": node_id,
+                        "name": "nightly-dir",
+                        "interval_secs": 86400,
+                        "params": { "engine": "directory", "target": "/opt/app", "output_dir": "/var/backups/opsku" }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sched_res.status(), StatusCode::CREATED);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let state_dir = std::env::temp_dir().join(format!("opsku-pty-{}", Uuid::new_v4()));
+    let mut cfg = enroll_with_core(&format!("http://{addr}"), &enroll_token, &state_dir)
+        .await
+        .unwrap();
+    cfg.metrics_interval_secs = 60;
+    let sk = load_or_create_identity(&state_dir).unwrap();
+
+    // Case 1: Default observe-only agent MUST deny PTY terminal
+    let cfg_no_shell = cfg.clone();
+    let sk1 = sk.clone();
+    let agent1 = tokio::spawn(async move {
+        let _ = run_session_once(&cfg_no_shell, &sk1).await;
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let term_url = format!("ws://{addr}/api/v1/nodes/{node_id}/terminal?token={ADMIN_TOKEN}");
+    let (mut ws1, _) = connect_async(&term_url).await.expect("connect term ws");
+    let first = tokio::time::timeout(Duration::from_secs(3), ws1.next())
+        .await
+        .expect("timeout")
+        .expect("frame")
+        .expect("ok");
+    if let Message::Text(txt) = first {
+        let env: Envelope = serde_json::from_str(&txt).unwrap();
+        assert_eq!(env.msg_type, "term.close");
+        assert!(
+            env.payload["reason"]
+                .as_str()
+                .unwrap()
+                .contains("CAPABILITY_DENIED")
+        );
+    } else {
+        panic!("expected text term.close frame");
+    }
+    agent1.abort();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Case 2: Agent with explicit Capability::Shell runs real PTY command over WS
+    let mut cfg_shell = cfg;
+    cfg_shell.capabilities = vec![Capability::Observe, Capability::Shell];
+    let agent2 = tokio::spawn(async move {
+        let _ = run_session_once(&cfg_shell, &sk).await;
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let (mut ws2, _) = connect_async(&term_url).await.expect("connect term ws 2");
+    let send_cmd = Envelope::new(
+        FrameKind::Stream,
+        "term.data",
+        serde_json::to_value(TermData {
+            channel_id: Uuid::nil(),
+            data_b64: B64.encode(b"echo opsku-pty-verified\nexit\n"),
+        })
+        .unwrap(),
+    );
+    ws2.send(Message::Text(
+        serde_json::to_string(&send_cmd).unwrap().into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut combined = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(Message::Text(txt)))) =
+            tokio::time::timeout(Duration::from_millis(500), ws2.next()).await
+            && let Ok(env) = serde_json::from_str::<Envelope>(&txt)
+            && env.msg_type == "term.data"
+            && let Some(b64) = env.payload["data_b64"].as_str()
+            && let Ok(bytes) = B64.decode(b64)
+        {
+            combined.push_str(&String::from_utf8_lossy(&bytes));
+            if combined.contains("opsku-pty-verified") {
+                break;
+            }
+        }
+    }
+    assert!(
+        combined.contains("opsku-pty-verified"),
+        "expected PTY output to contain marker, got: {combined:?}"
+    );
+
+    agent2.abort();
+    server.abort();
+    let _ = std::fs::remove_dir_all(&state_dir);
+}

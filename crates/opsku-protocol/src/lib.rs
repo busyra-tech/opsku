@@ -449,6 +449,22 @@ pub enum BackupEngine {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct S3UploadConfig {
+    pub endpoint: String,
+    pub bucket: String,
+    #[serde(default = "default_s3_region")]
+    pub region: String,
+    #[serde(default)]
+    pub prefix: Option<String>,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+}
+
+fn default_s3_region() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupRunParams {
     pub engine: BackupEngine,
     pub target: String,
@@ -457,6 +473,79 @@ pub struct BackupRunParams {
     #[serde(default)]
     pub user: Option<String>,
     pub output_dir: String,
+    #[serde(default)]
+    pub s3: Option<S3UploadConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupRestoreParams {
+    pub engine: BackupEngine,
+    pub archive_path: String,
+    pub expected_sha256: String,
+    pub target: String,
+    #[serde(default)]
+    pub database: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default = "default_true")]
+    pub pre_restore_snapshot: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TermOpen {
+    pub channel_id: Uuid,
+    #[serde(default = "default_cols")]
+    pub cols: u16,
+    #[serde(default = "default_rows")]
+    pub rows: u16,
+}
+
+fn default_cols() -> u16 {
+    80
+}
+
+fn default_rows() -> u16 {
+    24
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TermData {
+    pub channel_id: Uuid,
+    pub data_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TermResize {
+    pub channel_id: Uuid,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TermClose {
+    pub channel_id: Uuid,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogsSubscribe {
+    pub channel_id: Uuid,
+    pub source: String,
+    pub target: String,
+    #[serde(default = "default_log_tail")]
+    pub tail: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogsChunk {
+    pub channel_id: Uuid,
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogsUnsubscribe {
+    pub channel_id: Uuid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

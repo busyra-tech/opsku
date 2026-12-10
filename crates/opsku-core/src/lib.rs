@@ -3,7 +3,7 @@ pub mod config;
 use axum::{
     Json, Router,
     extract::{
-        Path as AxumPath, State,
+        Path as AxumPath, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode},
@@ -16,8 +16,8 @@ use ed25519_dalek::VerifyingKey;
 use futures_util::{SinkExt, StreamExt};
 use opsku_protocol::{
     AgentHello, AuthChallenge, AuthProve, EnrollRequest, EnrollResponse, Envelope, ErrorCode,
-    FrameKind, MAX_FRAME_BYTES, MetricsTick, RpcRequest, RpcResponse, generate_nonce_b64,
-    is_destructive_rpc, sha256_hex, verify_challenge,
+    FrameKind, MAX_FRAME_BYTES, MetricsTick, RpcRequest, RpcResponse, TermClose, TermOpen,
+    generate_nonce_b64, is_destructive_rpc, sha256_hex, verify_challenge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -48,6 +48,7 @@ impl AppState {
 pub struct AgentHub {
     agents: RwLock<HashMap<Uuid, mpsc::Sender<Envelope>>>,
     pending: RwLock<HashMap<Uuid, oneshot::Sender<RpcResponse>>>,
+    streams: RwLock<HashMap<Uuid, mpsc::Sender<Envelope>>>,
 }
 
 impl AgentHub {
@@ -62,6 +63,34 @@ impl AgentHub {
     pub async fn resolve_rpc(&self, req_id: Uuid, resp: RpcResponse) {
         if let Some(tx) = self.pending.write().await.remove(&req_id) {
             let _ = tx.send(resp);
+        }
+    }
+
+    pub async fn send_to_agent(&self, node_id: Uuid, env: Envelope) -> Result<(), &'static str> {
+        let sender = self
+            .agents
+            .read()
+            .await
+            .get(&node_id)
+            .cloned()
+            .ok_or("agent offline")?;
+        sender.send(env).await.map_err(|_| "agent channel closed")
+    }
+
+    pub async fn register_stream(&self, channel_id: Uuid, tx: mpsc::Sender<Envelope>) {
+        self.streams.write().await.insert(channel_id, tx);
+    }
+
+    pub async fn unregister_stream(&self, channel_id: Uuid) {
+        self.streams.write().await.remove(&channel_id);
+    }
+
+    pub async fn forward_stream_from_agent(&self, env: Envelope) {
+        if let Some(ch_str) = env.payload.get("channel_id").and_then(|v| v.as_str())
+            && let Ok(ch_id) = Uuid::parse_str(ch_str)
+            && let Some(tx) = self.streams.read().await.get(&ch_id).cloned()
+        {
+            let _ = tx.send(env).await;
         }
     }
 
@@ -146,6 +175,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/agent/ws", get(agent_ws))
         .route("/api/v1/nodes", get(list_nodes).post(create_node))
         .route("/api/v1/nodes/{id}/rpc", post(dispatch_node_rpc))
+        .route("/api/v1/nodes/{id}/terminal", get(node_terminal_ws))
+        .route(
+            "/api/v1/backups/schedules",
+            get(list_backup_schedules).post(create_backup_schedule),
+        )
         .with_state(state)
 }
 
@@ -576,6 +610,255 @@ async fn dispatch_node_rpc(
     (status, Json(serde_json::to_value(resp).expect("serialize")))
 }
 
+#[derive(Debug, Deserialize)]
+struct TokenQuery {
+    token: Option<String>,
+}
+
+async fn node_terminal_ws(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    AxumPath(node_id): AxumPath<Uuid>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> impl IntoResponse {
+    let authed = check_admin_auth(&headers, &state.admin_token)
+        || q.token
+            .as_deref()
+            .is_some_and(|t| bool::from(t.as_bytes().ct_eq(state.admin_token.as_bytes())));
+    if !authed {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    ws.max_message_size(MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_terminal_bridge(socket, state, node_id))
+}
+
+async fn handle_terminal_bridge(socket: WebSocket, state: AppState, node_id: Uuid) {
+    let channel_id = Uuid::new_v4();
+    let (mut client_tx, mut client_rx) = socket.split();
+    let (agent_to_client_tx, mut agent_to_client_rx) = mpsc::channel::<Envelope>(128);
+    state
+        .hub
+        .register_stream(channel_id, agent_to_client_tx)
+        .await;
+
+    let open_env = Envelope::new(
+        FrameKind::Stream,
+        "term.open",
+        serde_json::to_value(TermOpen {
+            channel_id,
+            cols: 80,
+            rows: 24,
+        })
+        .expect("serialize term.open"),
+    );
+    if state.hub.send_to_agent(node_id, open_env).await.is_err() {
+        let _ = client_tx
+            .send(Message::Text(
+                serde_json::to_string(&Envelope::new(
+                    FrameKind::Stream,
+                    "term.close",
+                    serde_json::to_value(TermClose {
+                        channel_id,
+                        reason: Some("agent offline".into()),
+                    })
+                    .unwrap_or_default(),
+                ))
+                .unwrap_or_default()
+                .into(),
+            ))
+            .await;
+        state.hub.unregister_stream(channel_id).await;
+        return;
+    }
+
+    let writer = tokio::spawn(async move {
+        while let Some(env) = agent_to_client_rx.recv().await {
+            let txt = serde_json::to_string(&env).unwrap_or_default();
+            if client_tx.send(Message::Text(txt.into())).await.is_err() {
+                break;
+            }
+            if env.msg_type == "term.close" {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = client_rx.next().await {
+        let Message::Text(txt) = msg else { continue };
+        let Ok(mut env) = serde_json::from_str::<Envelope>(&txt) else {
+            continue;
+        };
+        if env.kind != FrameKind::Stream {
+            continue;
+        }
+        // Always stamp server-assigned channel_id so client cannot hijack another stream.
+        if let Some(obj) = env.payload.as_object_mut() {
+            obj.insert("channel_id".into(), json!(channel_id));
+        }
+        if state.hub.send_to_agent(node_id, env).await.is_err() {
+            break;
+        }
+    }
+
+    let _ = state
+        .hub
+        .send_to_agent(
+            node_id,
+            Envelope::new(
+                FrameKind::Stream,
+                "term.close",
+                serde_json::to_value(TermClose {
+                    channel_id,
+                    reason: Some("client disconnected".into()),
+                })
+                .unwrap_or_default(),
+            ),
+        )
+        .await;
+    writer.abort();
+    state.hub.unregister_stream(channel_id).await;
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateBackupScheduleBody {
+    node_id: Uuid,
+    name: String,
+    interval_secs: i64,
+    params: serde_json::Value,
+}
+
+async fn create_backup_schedule(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<CreateBackupScheduleBody>,
+) -> impl IntoResponse {
+    if !check_admin_auth(&headers, &state.admin_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        );
+    }
+    if body.name.trim().is_empty() || body.interval_secs < 300 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "name required and interval_secs must be >= 300" })),
+        );
+    }
+    let id = Uuid::new_v4().to_string();
+    let now = Utc::now();
+    let next_run = (now + Duration::seconds(body.interval_secs)).to_rfc3339();
+    if sqlx::query(
+        "INSERT INTO backup_schedules (id, node_id, name, interval_secs, params_json, enabled, next_run_at, created_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+    )
+    .bind(&id)
+    .bind(body.node_id.to_string())
+    .bind(body.name.trim())
+    .bind(body.interval_secs)
+    .bind(body.params.to_string())
+    .bind(&next_run)
+    .bind(now.to_rfc3339())
+    .execute(&state.db)
+    .await
+    .is_err()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "failed creating backup schedule (verify node_id)" })),
+        );
+    }
+    (
+        StatusCode::CREATED,
+        Json(json!({ "id": id, "next_run_at": next_run })),
+    )
+}
+
+async fn list_backup_schedules(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !check_admin_auth(&headers, &state.admin_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        );
+    }
+    let rows = sqlx::query(
+        "SELECT id, node_id, name, interval_secs, params_json, enabled, last_run_at, last_status, next_run_at FROM backup_schedules ORDER BY created_at DESC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.get::<String, _>("id"),
+                "node_id": r.get::<String, _>("node_id"),
+                "name": r.get::<String, _>("name"),
+                "interval_secs": r.get::<i64, _>("interval_secs"),
+                "params": serde_json::from_str::<serde_json::Value>(r.get("params_json")).unwrap_or(json!({})),
+                "enabled": r.get::<i64, _>("enabled") == 1,
+                "last_run_at": r.get::<Option<String>, _>("last_run_at"),
+                "last_status": r.get::<Option<String>, _>("last_status"),
+                "next_run_at": r.get::<String, _>("next_run_at"),
+            })
+        })
+        .collect();
+    (StatusCode::OK, Json(json!({ "schedules": items })))
+}
+
+pub fn spawn_backup_scheduler(state: AppState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let now_str = Utc::now().to_rfc3339();
+            let due = sqlx::query(
+                "SELECT id, node_id, interval_secs, params_json FROM backup_schedules WHERE enabled = 1 AND next_run_at <= ?",
+            )
+            .bind(&now_str)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
+
+            for r in due {
+                let id: String = r.get("id");
+                let node_str: String = r.get("node_id");
+                let interval_secs: i64 = r.get("interval_secs");
+                let params: serde_json::Value =
+                    serde_json::from_str(r.get("params_json")).unwrap_or(json!({}));
+                let Ok(node_id) = Uuid::parse_str(&node_str) else {
+                    continue;
+                };
+                let req = RpcRequest {
+                    idempotency_key: format!("sched-{id}-{}", Utc::now().timestamp()),
+                    actor: "scheduler".into(),
+                    timeout_ms: 55_000,
+                    dry_run: false,
+                    approval_id: None,
+                    params,
+                };
+                let status = match state.hub.call_rpc(node_id, "backup.run", req).await {
+                    Ok(resp) if resp.ok => "succeeded",
+                    _ => "failed",
+                };
+                let next_run =
+                    (Utc::now() + Duration::seconds(interval_secs.max(300))).to_rfc3339();
+                let _ = sqlx::query(
+                    "UPDATE backup_schedules SET last_run_at = ?, last_status = ?, next_run_at = ? WHERE id = ?",
+                )
+                .bind(Utc::now().to_rfc3339())
+                .bind(status)
+                .bind(&next_run)
+                .bind(&id)
+                .execute(&state.db)
+                .await;
+            }
+        }
+    });
+}
+
 async fn enroll_agent(
     State(state): State<AppState>,
     Json(req): Json<EnrollRequest>,
@@ -854,6 +1137,9 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 if let Ok(resp) = serde_json::from_value::<RpcResponse>(env.payload) {
                     state.hub.resolve_rpc(env.id, resp).await;
                 }
+            }
+            FrameKind::Stream => {
+                state.hub.forward_stream_from_agent(env).await;
             }
             _ => {}
         }

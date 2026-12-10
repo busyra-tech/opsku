@@ -23,6 +23,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio-tungstenite.workspace = true
 http-body-util = "0.1"
 opsku-agent = { path = "../opsku-agent" }
 rand.workspace = true

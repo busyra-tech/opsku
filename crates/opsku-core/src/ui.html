@@ -8,19 +8,20 @@
     :root { --bg:#0b0f14; --panel:#121821; --border:#233044; --text:#e6edf3; --muted:#8b9bb4; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --accent:#38bdf8; }
     * { box-sizing:border-box; }
     body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
-    header { display:flex; align-items:center; justify-content:space-between; padding:14px 20px; border-bottom:1px solid var(--border); background:var(--panel); }
+    header { display:flex; align-items:center; justify-content:space-between; padding:14px 20px; border-bottom:1px solid var(--border); background:var(--panel); gap:12px; flex-wrap:wrap; }
     .brand { display:flex; align-items:center; gap:10px; font-weight:700; letter-spacing:.3px; }
-    main { max-width:1080px; margin:20px auto; padding:0 16px; display:grid; gap:16px; }
+    main { max-width:1120px; margin:20px auto; padding:0 16px; display:grid; gap:16px; }
     .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; }
-    .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
-    input, select, button { background:#0d131b; color:var(--text); border:1px solid var(--border); border-radius:7px; padding:8px 10px; font:inherit; }
+    .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+    input, select, button { background:#0d131b; color:var(--text); border:1px solid var(--border); border-radius:7px; padding:7px 10px; font:inherit; }
     button { background:var(--accent); color:#04111d; font-weight:600; border:none; cursor:pointer; }
     button.sec { background:#1d2838; color:var(--text); border:1px solid var(--border); }
     .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; background:#1d2838; }
     .online { color:var(--ok); } .offline,.pending { color:var(--warn); } .prod { color:var(--err); }
-    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:12px; margin-top:12px; }
-    pre { background:#070a0e; border:1px solid var(--border); border-radius:8px; padding:10px; overflow:auto; max-height:240px; font-size:12px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(310px,1fr)); gap:12px; margin-top:12px; }
+    pre { background:#070a0e; border:1px solid var(--border); border-radius:8px; padding:10px; overflow:auto; max-height:260px; font-size:12px; margin:0; }
     .muted { color:var(--muted); font-size:12px; }
+    .term-box { background:#05080c; border:1px solid var(--border); border-radius:8px; padding:10px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; height:240px; overflow:auto; white-space:pre-wrap; }
   </style>
 </head>
 <body>
@@ -45,22 +46,45 @@
         <select id="nodeEnv"><option value="dev">dev</option><option value="staging">staging</option><option value="prod">prod</option></select>
         <button onclick="createNode()">Issue 10m Token</button>
       </div>
-      <pre id="enrollOut" style="display:none"></pre>
+      <pre id="enrollOut" style="display:none;margin-top:10px"></pre>
     </section>
+
     <section class="card">
       <div class="row" style="justify-content:space-between">
         <strong>Fleet Nodes</strong>
-        <button class="sec" onclick="loadNodes()">Refresh</button>
+        <button class="sec" onclick="refreshAll()">Refresh</button>
       </div>
       <div id="nodes" class="grid"></div>
       <pre id="rpcOut" style="display:none;margin-top:12px"></pre>
+    </section>
+
+    <section id="termCard" class="card" style="display:none">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <strong id="termTitle">Web PTY Terminal</strong>
+        <button class="sec" onclick="closeTerminal()">Disconnect</button>
+      </div>
+      <div id="termLog" class="term-box"></div>
+      <div class="row" style="margin-top:8px">
+        <input id="termCmd" placeholder="command + Enter (requires shell capability)" style="flex:1" onkeydown="if(event.key==='Enter')sendTermCmd()" />
+        <button onclick="sendTermCmd()">Send</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row" style="justify-content:space-between">
+        <strong>Backup Schedules</strong>
+        <span class="muted">gzip -t + SHA-256 verified</span>
+      </div>
+      <div id="schedules" class="muted" style="margin-top:8px">Connect to load schedules.</div>
     </section>
   </main>
   <script>
     const $ = id => document.getElementById(id);
     const getTok = () => sessionStorage.getItem('opsku_tok') || '';
     $('tok').value = getTok();
-    function saveToken(){ sessionStorage.setItem('opsku_tok', $('tok').value.trim()); loadNodes(); }
+    let termWs = null;
+
+    function saveToken(){ sessionStorage.setItem('opsku_tok', $('tok').value.trim()); refreshAll(); }
     async function api(path, opts={}){
       const r = await fetch(path, { ...opts, headers: { 'authorization': 'Bearer ' + getTok(), 'content-type': 'application/json', ...(opts.headers||{}) } });
       return { status: r.status, body: await r.json().catch(()=>({})) };
@@ -71,18 +95,50 @@
       $('enrollOut').textContent = res.status === 201
         ? `node_id: ${res.body.node_id}\nenroll: opsku-agent enroll ${location.origin} ${res.body.enrollment_token}`
         : JSON.stringify(res.body, null, 2);
-      loadNodes();
+      refreshAll();
     }
-    async function runSnap(id){
-      const res = await api(`/api/v1/nodes/${id}/rpc`, { method:'POST', body: JSON.stringify({ method:'sys.snapshot' }) });
+    async function runRpc(id, method){
+      const res = await api(`/api/v1/nodes/${id}/rpc`, { method:'POST', body: JSON.stringify({ method }) });
       $('rpcOut').style.display = 'block';
       $('rpcOut').textContent = JSON.stringify(res.body, null, 2);
     }
-    async function loadNodes(){
+    function openTerminal(id, name){
+      closeTerminal();
+      $('termCard').style.display = 'block';
+      $('termTitle').textContent = `Web PTY Terminal · ${name}`;
+      $('termLog').textContent = 'Connecting...\n';
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      termWs = new WebSocket(`${proto}//${location.host}/api/v1/nodes/${id}/terminal?token=${encodeURIComponent(getTok())}`);
+      termWs.onmessage = ev => {
+        try {
+          const env = JSON.parse(ev.data);
+          if (env.type === 'term.data' && env.payload?.data_b64) {
+            $('termLog').textContent += atob(env.payload.data_b64);
+            $('termLog').scrollTop = $('termLog').scrollHeight;
+          } else if (env.type === 'term.close') {
+            $('termLog').textContent += `\n[closed: ${env.payload?.reason || 'eof'}]\n`;
+          }
+        } catch {}
+      };
+    }
+    function sendTermCmd(){
+      if (!termWs || termWs.readyState !== 1) return;
+      const line = $('termCmd').value + '\n';
+      $('termCmd').value = '';
+      termWs.send(JSON.stringify({
+        v: 1, kind: 'stream', id: crypto.randomUUID(), ts: new Date().toISOString(),
+        type: 'term.data', payload: { channel_id: '00000000-0000-0000-0000-000000000000', data_b64: btoa(line) }
+      }));
+    }
+    function closeTerminal(){
+      if (termWs) { termWs.close(); termWs = null; }
+      $('termCard').style.display = 'none';
+    }
+    async function refreshAll(){
       if (!getTok()) return;
-      const res = await api('/api/v1/nodes');
-      if (res.status !== 200) { $('nodes').innerHTML = `<div class="muted">HTTP ${res.status}</div>`; return; }
-      $('nodes').innerHTML = (res.body.nodes||[]).map(n => {
+      const [nRes, sRes] = await Promise.all([api('/api/v1/nodes'), api('/api/v1/backups/schedules')]);
+      if (nRes.status !== 200) { $('nodes').innerHTML = `<div class="muted">HTTP ${nRes.status}</div>`; return; }
+      $('nodes').innerHTML = (nRes.body.nodes||[]).map(n => {
         const m = n.last_metrics;
         const stats = m ? `CPU ${m.cpu_pct.toFixed(1)}% · RAM ${m.mem_used_mb}/${m.mem_total_mb} MB` : 'no telemetry yet';
         return `<div class="card">
@@ -91,11 +147,19 @@
           <div class="muted">modules: ${(n.detected_modules||[]).join(', ')||'none'}</div>
           <div class="muted">caps: ${(n.capabilities||[]).join(', ')}</div>
           <div class="muted" style="margin:6px 0">${stats}</div>
-          <button class="sec" onclick="runSnap('${n.id}')">Snapshot</button>
+          <div class="row">
+            <button class="sec" onclick="runRpc('${n.id}','sys.snapshot')">Snapshot</button>
+            <button class="sec" onclick="openTerminal('${n.id}','${n.name}')">Terminal</button>
+          </div>
         </div>`;
       }).join('') || '<div class="muted">No nodes enrolled yet.</div>';
+
+      const scheds = sRes.body?.schedules || [];
+      $('schedules').innerHTML = scheds.length
+        ? scheds.map(s => `<div><strong>${s.name}</strong> · every ${s.interval_secs}s · last: ${s.last_status || 'pending'} · next: ${s.next_run_at}</div>`).join('')
+        : 'No backup schedules configured.';
     }
-    if (getTok()) loadNodes();
+    if (getTok()) refreshAll();
   </script>
 </body>
 </html>

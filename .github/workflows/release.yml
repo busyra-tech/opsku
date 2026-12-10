@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  binaries:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binaries (linux-x86_64)
+        run: cargo build --release --locked --workspace
+      - name: Package artifacts and SHA256SUMS
+        run: |
+          mkdir -p dist
+          cp target/release/opsku-agent dist/opsku-agent-linux-x86_64
+          cp target/release/opsku-core dist/opsku-core-linux-x86_64
+          cp target/release/opsku-mcp dist/opsku-mcp-linux-x86_64
+          cp scripts/install-agent.sh dist/install-agent.sh
+          (cd dist && sha256sum opsku-*-linux-x86_64 > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/opsku-agent-linux-x86_64
+            dist/opsku-core-linux-x86_64
+            dist/opsku-mcp-linux-x86_64
+            dist/install-agent.sh
+            dist/SHA256SUMS.txt
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/opsku-core
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -1,0 +1,28 @@
+[package]
+name = "opsku-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+opsku-protocol = { path = "../opsku-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+opsku-agent = { path = "../opsku-agent" }
+rand.workspace = true
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

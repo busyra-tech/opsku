@@ -236,7 +236,17 @@ pub fn collect_metrics() -> MetricsTick {
     let load = System::load_average();
     let disks = Disks::new_with_refreshed_list()
         .iter()
-        .filter(|d| d.total_space() > 0)
+        .filter(|d| {
+            if d.total_space() == 0 {
+                return false;
+            }
+            let m = d.mount_point().to_string_lossy();
+            !(m.starts_with("/var/lib/docker/")
+                || m.starts_with("/snap/")
+                || m.starts_with("/run/")
+                || m == "/tmp"
+                || m == "/var/tmp")
+        })
         .map(|d| {
             let total_gb = d.total_space() as f64 / 1_073_741_824.0;
             let used_gb =
@@ -1341,6 +1351,39 @@ pub async fn dispatch_rpc(
             match run_cmd("docker", &[&p.action, &p.container]).await {
                 Ok(_) => {
                     RpcResponse::success(json!({ "container": p.container, "action": p.action }))
+                }
+                Err(e) => e,
+            }
+        }
+        "docker.ps" => {
+            if let Err((code, e)) = cfg.ensure_capability(Capability::Observe) {
+                return RpcResponse::failure(code, e.to_string(), false);
+            }
+            if !Path::new("/var/run/docker.sock").exists() {
+                return RpcResponse::failure(
+                    ErrorCode::ModuleUnavailable,
+                    "docker socket not detected on this host",
+                    false,
+                );
+            }
+            match run_cmd("docker", &["ps", "-a", "--format", "{{json .}}"]).await {
+                Ok(out) => {
+                    let containers: Vec<serde_json::Value> = out
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                        .map(|v| {
+                            json!({
+                                "id": v.get("ID").and_then(|x| x.as_str()).unwrap_or(""),
+                                "name": v.get("Names").and_then(|x| x.as_str()).unwrap_or(""),
+                                "image": v.get("Image").and_then(|x| x.as_str()).unwrap_or(""),
+                                "state": v.get("State").and_then(|x| x.as_str()).unwrap_or(""),
+                                "status": v.get("Status").and_then(|x| x.as_str()).unwrap_or(""),
+                                "ports": v.get("Ports").and_then(|x| x.as_str()).unwrap_or(""),
+                            })
+                        })
+                        .take(200)
+                        .collect();
+                    RpcResponse::success(json!({ "containers": containers }))
                 }
                 Err(e) => e,
             }

@@ -32,8 +32,8 @@ Open `http://127.0.0.1:8090` and issue a 10-minute enrollment token.
 ### 2. Install `opsku-agent` on a Linux VPS
 
 ```bash
-curl -fsSL https://github.com/busyra-tech/opsku/releases/download/v0.1.1/install-agent.sh -o install-agent.sh
-sudo bash install-agent.sh --release v0.1.1 https://your-opsku-core.example <ENROLLMENT_TOKEN>
+curl -fsSL https://github.com/busyra-tech/opsku/releases/download/v0.1.2/install-agent.sh -o install-agent.sh
+sudo bash install-agent.sh --release v0.1.2 https://your-opsku-core.example <ENROLLMENT_TOKEN>
 ```
 
 Edit `/etc/opsku-agent/agent.toml` on the VPS to opt into additional capabilities (`ops`, `deploy`, `shell`).

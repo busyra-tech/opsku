@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1.7
+FROM debian:bookworm-slim
+ARG TARGETARCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home opsku \
+    && mkdir -p /data && chown -R opsku:opsku /data
+
+WORKDIR /data
+COPY --chown=opsku:opsku dist/opsku-core-linux-${TARGETARCH} /usr/local/bin/opsku-core
+RUN chmod 0755 /usr/local/bin/opsku-core
+USER opsku
+
+ENV DATABASE_URL=sqlite:///data/opsku.db?mode=rwc
+ENV OPSKU_BIND_ADDR=0.0.0.0:8090
+ENV OPSKU_ALLOW_PUBLIC_BIND=true
+EXPOSE 8090
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8090/api/v1/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/opsku-core"]

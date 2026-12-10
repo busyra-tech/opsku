@@ -25,6 +25,7 @@ if [ "${1:-}" = "--release" ]; then
   ARCH="$(uname -m)"
   case "$ARCH" in
     x86_64|amd64) ASSET="opsku-agent-linux-x86_64" ;;
+    aarch64|arm64) ASSET="opsku-agent-linux-aarch64" ;;
     *) echo "ERROR: unsupported architecture '$ARCH' (build from source with cargo build --release -p opsku-agent)" >&2; exit 1 ;;
   esac
 

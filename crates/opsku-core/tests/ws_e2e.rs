@@ -79,7 +79,7 @@ async fn full_enroll_ws_rpc_capability_prod_guard_and_backup_e2e() {
         let status: String = row.get("status");
         let ver: Option<String> = row.get("agent_version");
         let metrics: Option<String> = row.get("last_metrics_json");
-        if status == "online" && ver.as_deref() == Some("0.1.0") && metrics.is_some() {
+        if status == "online" && ver.as_deref() == Some("0.1.1") && metrics.is_some() {
             online = true;
             break;
         }
@@ -437,4 +437,46 @@ async fn pty_terminal_denied_without_shell_and_executes_when_opted_in() {
     agent2.abort();
     server.abort();
     let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test]
+async fn compose_lint_endpoint_and_logs_ws_auth_guard() {
+    let db = init_db("sqlite::memory:").await.expect("init db");
+    let app = build_router(AppState::new(db, ADMIN_TOKEN.into()));
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/compose/lint")
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "yaml": "services:\n  db:\n    ports:\n      - \"3306:3306\"\n" })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["passed"], false);
+    assert_eq!(body["error_count"], 1);
+
+    let unauth_logs = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/nodes/{}/logs/ws?source=docker&target=mysql",
+                    Uuid::new_v4()
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_logs.status(), StatusCode::UNAUTHORIZED);
 }

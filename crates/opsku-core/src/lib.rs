@@ -16,8 +16,9 @@ use ed25519_dalek::VerifyingKey;
 use futures_util::{SinkExt, StreamExt};
 use opsku_protocol::{
     AgentHello, AuthChallenge, AuthProve, EnrollRequest, EnrollResponse, Envelope, ErrorCode,
-    FrameKind, MAX_FRAME_BYTES, MetricsTick, RpcRequest, RpcResponse, TermClose, TermOpen,
-    generate_nonce_b64, is_destructive_rpc, sha256_hex, verify_challenge,
+    FrameKind, LogsSubscribe, LogsUnsubscribe, MAX_FRAME_BYTES, MetricsTick, RpcRequest,
+    RpcResponse, TermClose, TermOpen, generate_nonce_b64, is_destructive_rpc, is_valid_safe_name,
+    lint_compose_yaml, sha256_hex, verify_challenge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -176,6 +177,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/nodes", get(list_nodes).post(create_node))
         .route("/api/v1/nodes/{id}/rpc", post(dispatch_node_rpc))
         .route("/api/v1/nodes/{id}/terminal", get(node_terminal_ws))
+        .route("/api/v1/nodes/{id}/logs/ws", get(node_logs_ws))
+        .route("/api/v1/compose/lint", post(lint_compose_endpoint))
         .route(
             "/api/v1/backups/schedules",
             get(list_backup_schedules).post(create_backup_schedule),
@@ -616,11 +619,11 @@ struct TokenQuery {
 }
 
 async fn node_terminal_ws(
-    ws: WebSocketUpgrade,
     State(state): State<AppState>,
     AxumPath(node_id): AxumPath<Uuid>,
     headers: HeaderMap,
     Query(q): Query<TokenQuery>,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> impl IntoResponse {
     let authed = check_admin_auth(&headers, &state.admin_token)
         || q.token
@@ -629,6 +632,9 @@ async fn node_terminal_ws(
     if !authed {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let Ok(ws) = ws else {
+        return StatusCode::UPGRADE_REQUIRED.into_response();
+    };
     ws.max_message_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| handle_terminal_bridge(socket, state, node_id))
 }
@@ -713,6 +719,130 @@ async fn handle_terminal_bridge(socket: WebSocket, state: AppState, node_id: Uui
                     reason: Some("client disconnected".into()),
                 })
                 .unwrap_or_default(),
+            ),
+        )
+        .await;
+    writer.abort();
+    state.hub.unregister_stream(channel_id).await;
+}
+
+#[derive(Debug, Deserialize)]
+struct LintComposeBody {
+    yaml: String,
+}
+
+async fn lint_compose_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<LintComposeBody>,
+) -> impl IntoResponse {
+    if !check_admin_auth(&headers, &state.admin_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        );
+    }
+    let report = lint_compose_yaml(&body.yaml);
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(report).unwrap_or_default()),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct LogsWsQuery {
+    token: Option<String>,
+    source: String,
+    target: String,
+    #[serde(default = "default_ws_tail")]
+    tail: u32,
+}
+
+fn default_ws_tail() -> u32 {
+    100
+}
+
+async fn node_logs_ws(
+    State(state): State<AppState>,
+    AxumPath(node_id): AxumPath<Uuid>,
+    headers: HeaderMap,
+    Query(q): Query<LogsWsQuery>,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> impl IntoResponse {
+    let authed = check_admin_auth(&headers, &state.admin_token)
+        || q.token
+            .as_deref()
+            .is_some_and(|t| bool::from(t.as_bytes().ct_eq(state.admin_token.as_bytes())));
+    if !authed {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !matches!(q.source.as_str(), "docker" | "systemd") || !is_valid_safe_name(&q.target) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok(ws) = ws else {
+        return StatusCode::UPGRADE_REQUIRED.into_response();
+    };
+    ws.max_message_size(MAX_FRAME_BYTES)
+        .on_upgrade(move |socket| {
+            handle_logs_bridge(socket, state, node_id, q.source, q.target, q.tail)
+        })
+}
+
+async fn handle_logs_bridge(
+    socket: WebSocket,
+    state: AppState,
+    node_id: Uuid,
+    source: String,
+    target: String,
+    tail: u32,
+) {
+    let channel_id = Uuid::new_v4();
+    let (mut client_tx, mut client_rx) = socket.split();
+    let (agent_to_client_tx, mut agent_to_client_rx) = mpsc::channel::<Envelope>(128);
+    state
+        .hub
+        .register_stream(channel_id, agent_to_client_tx)
+        .await;
+
+    let sub_env = Envelope::new(
+        FrameKind::Stream,
+        "logs.subscribe",
+        serde_json::to_value(LogsSubscribe {
+            channel_id,
+            source,
+            target,
+            tail,
+        })
+        .unwrap_or_default(),
+    );
+    if state.hub.send_to_agent(node_id, sub_env).await.is_err() {
+        state.hub.unregister_stream(channel_id).await;
+        return;
+    }
+
+    let writer = tokio::spawn(async move {
+        while let Some(env) = agent_to_client_rx.recv().await {
+            let txt = serde_json::to_string(&env).unwrap_or_default();
+            if client_tx.send(Message::Text(txt.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = client_rx.next().await {
+        if matches!(msg, Message::Close(_)) {
+            break;
+        }
+    }
+
+    let _ = state
+        .hub
+        .send_to_agent(
+            node_id,
+            Envelope::new(
+                FrameKind::Stream,
+                "logs.unsubscribe",
+                serde_json::to_value(LogsUnsubscribe { channel_id }).unwrap_or_default(),
             ),
         )
         .await;

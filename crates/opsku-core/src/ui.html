@@ -70,6 +70,31 @@
       </div>
     </section>
 
+    <section id="logsCard" class="card" style="display:none">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <strong id="logsTitle">Live Logs</strong>
+        <button class="sec" onclick="closeLogs()">Stop</button>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <select id="logSrc"><option value="docker">docker</option><option value="systemd">systemd</option></select>
+        <input id="logTarget" placeholder="container or unit name" style="flex:1" />
+        <button onclick="startLogs()">Stream</button>
+      </div>
+      <div id="logsBox" class="term-box"></div>
+    </section>
+
+    <section class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <strong>Compose Security Linter</strong>
+        <span class="muted">Checks 0.0.0.0 DB ports, privileged, default secrets</span>
+      </div>
+      <textarea id="lintYaml" rows="5" style="width:100%;background:#0d131b;color:var(--text);border:1px solid var(--border);border-radius:7px;padding:8px;font-family:monospace;font-size:12px" placeholder="Paste docker-compose.yml here..."></textarea>
+      <div class="row" style="margin-top:8px">
+        <button onclick="runComposeLint()">Lint Compose</button>
+      </div>
+      <pre id="lintOut" style="display:none;margin-top:8px"></pre>
+    </section>
+
     <section class="card">
       <div class="row" style="justify-content:space-between">
         <strong>Backup Schedules</strong>
@@ -83,6 +108,8 @@
     const getTok = () => sessionStorage.getItem('opsku_tok') || '';
     $('tok').value = getTok();
     let termWs = null;
+    let logsWs = null;
+    let logsNodeId = null;
 
     function saveToken(){ sessionStorage.setItem('opsku_tok', $('tok').value.trim()); refreshAll(); }
     async function api(path, opts={}){
@@ -130,6 +157,41 @@
         type: 'term.data', payload: { channel_id: '00000000-0000-0000-0000-000000000000', data_b64: btoa(line) }
       }));
     }
+    function openLogs(id, name){
+      closeLogs();
+      logsNodeId = id;
+      $('logsCard').style.display = 'block';
+      $('logsTitle').textContent = `Live Logs · ${name}`;
+      $('logsBox').textContent = '';
+    }
+    function startLogs(){
+      if (!logsNodeId) return;
+      if (logsWs) { logsWs.close(); logsWs = null; }
+      const src = $('logSrc').value;
+      const target = $('logTarget').value.trim();
+      if (!target) return;
+      $('logsBox').textContent = `Streaming ${src}:${target}...\n`;
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      logsWs = new WebSocket(`${proto}//${location.host}/api/v1/nodes/${logsNodeId}/logs/ws?source=${encodeURIComponent(src)}&target=${encodeURIComponent(target)}&token=${encodeURIComponent(getTok())}`);
+      logsWs.onmessage = ev => {
+        try {
+          const env = JSON.parse(ev.data);
+          if (env.type === 'logs.chunk' && env.payload?.line !== undefined) {
+            $('logsBox').textContent += env.payload.line + '\n';
+            $('logsBox').scrollTop = $('logsBox').scrollHeight;
+          }
+        } catch {}
+      };
+    }
+    function closeLogs(){
+      if (logsWs) { logsWs.close(); logsWs = null; }
+      $('logsCard').style.display = 'none';
+    }
+    async function runComposeLint(){
+      const res = await api('/api/v1/compose/lint', { method:'POST', body: JSON.stringify({ yaml: $('lintYaml').value }) });
+      $('lintOut').style.display = 'block';
+      $('lintOut').textContent = JSON.stringify(res.body, null, 2);
+    }
     function closeTerminal(){
       if (termWs) { termWs.close(); termWs = null; }
       $('termCard').style.display = 'none';
@@ -150,6 +212,7 @@
           <div class="row">
             <button class="sec" onclick="runRpc('${n.id}','sys.snapshot')">Snapshot</button>
             <button class="sec" onclick="openTerminal('${n.id}','${n.name}')">Terminal</button>
+            <button class="sec" onclick="openLogs('${n.id}','${n.name}')">Logs</button>
           </div>
         </div>`;
       }).join('') || '<div class="muted">No nodes enrolled yet.</div>';

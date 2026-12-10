@@ -1,0 +1,16 @@
+services:
+  opsku-core:
+    image: ghcr.io/busyra-tech/opsku-core:latest
+    container_name: opsku-core
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      OPSKU_SIGNING_KEY: ${OPSKU_SIGNING_KEY:?set 32+ char random OPSKU_SIGNING_KEY}
+      OPSKU_ADMIN_TOKEN: ${OPSKU_ADMIN_TOKEN:?set 24+ char random OPSKU_ADMIN_TOKEN}
+      DATABASE_URL: sqlite:///data/opsku.db?mode=rwc
+    volumes:
+      - opsku_data:/data
+
+volumes:
+  opsku_data:

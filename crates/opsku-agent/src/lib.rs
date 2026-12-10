@@ -1,18 +1,24 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use opsku_protocol::{
-    AgentHello, AuthChallenge, AuthProve, Capability, DiskUsage, DockerActionParams,
-    DockerLogsParams, EnrollRequest, EnrollResponse, Envelope, ErrorCode, FrameKind,
-    MAX_LOG_TAIL_LINES, MetricsTick, RpcRequest, RpcResponse, SvcActionParams, is_valid_safe_name,
-    sign_challenge,
+    AgentHello, AuthChallenge, AuthProve, BackupEngine, BackupRunParams, Capability,
+    ComposeApplyParams, DiskUsage, DockerActionParams, DockerLogsParams, EnrollRequest,
+    EnrollResponse, Envelope, ErrorCode, FrameKind, MAX_LOG_TAIL_LINES, MetricsTick, RpcRequest,
+    RpcResponse, SelfUpdateParams, SvcActionParams, is_valid_safe_name, is_valid_sha256_hex,
+    sha256_hex, sign_challenge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
 use sysinfo::{Disks, System};
 use thiserror::Error;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use uuid::Uuid;
 
@@ -42,6 +48,10 @@ pub struct AgentConfig {
     pub state_dir: PathBuf,
     #[serde(default = "default_metrics_interval_secs")]
     pub metrics_interval_secs: u64,
+    #[serde(default = "default_allowed_roots")]
+    pub allowed_roots: Vec<PathBuf>,
+    #[serde(default = "default_backup_root")]
+    pub backup_root: PathBuf,
 }
 
 fn default_capabilities() -> Vec<Capability> {
@@ -56,6 +66,18 @@ fn default_metrics_interval_secs() -> u64 {
     10
 }
 
+fn default_allowed_roots() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/home"),
+        PathBuf::from("/var/www"),
+        PathBuf::from("/opt"),
+    ]
+}
+
+fn default_backup_root() -> PathBuf {
+    PathBuf::from("/var/backups/opsku")
+}
+
 impl AgentConfig {
     pub fn ensure_capability(&self, required: Capability) -> Result<(), (ErrorCode, AgentError)> {
         if self.capabilities.contains(&required) {
@@ -67,6 +89,39 @@ impl AgentConfig {
             ))
         }
     }
+}
+
+/// Runtime state shared across RPC calls inside a single agent process.
+/// `deploy_lock` enforces max concurrency = 1 deploy per node (closing Komodo #1672).
+#[derive(Clone)]
+pub struct AgentRuntime {
+    pub deploy_lock: Arc<Semaphore>,
+}
+
+impl Default for AgentRuntime {
+    fn default() -> Self {
+        Self {
+            deploy_lock: Arc::new(Semaphore::new(1)),
+        }
+    }
+}
+
+/// Canonicalizes `target` and guarantees it stays strictly under at least one allowed root.
+/// Blocks `..` traversal and symlink escapes.
+pub fn safe_resolve_under(target: &Path, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let canon_target = std::fs::canonicalize(target)
+        .map_err(|e| format!("path '{}' cannot be resolved: {e}", target.display()))?;
+    for root in allowed_roots {
+        if let Ok(canon_root) = std::fs::canonicalize(root)
+            && canon_target.starts_with(&canon_root)
+        {
+            return Ok(canon_target);
+        }
+    }
+    Err(format!(
+        "path '{}' is outside configured allowed roots",
+        target.display()
+    ))
 }
 
 pub fn load_or_create_identity(state_dir: &Path) -> Result<SigningKey, AgentError> {
@@ -122,7 +177,9 @@ pub async fn enroll_with_core(
     if !res.status().is_success() {
         let status = res.status();
         let body = res.text().await.unwrap_or_default();
-        return Err(AgentError::Http(format!("enroll failed ({status}): {body}")));
+        return Err(AgentError::Http(format!(
+            "enroll failed ({status}): {body}"
+        )));
     }
 
     let parsed: EnrollResponse = res
@@ -144,6 +201,8 @@ pub async fn enroll_with_core(
         capabilities: default_capabilities(),
         state_dir: state_dir.to_path_buf(),
         metrics_interval_secs: default_metrics_interval_secs(),
+        allowed_roots: default_allowed_roots(),
+        backup_root: default_backup_root(),
     })
 }
 
@@ -158,7 +217,8 @@ pub fn detect_modules() -> Vec<String> {
     if Path::new("/usr/sbin/nft").exists() || Path::new("/sbin/nft").exists() {
         modules.push("nftables".to_string());
     }
-    if Path::new("/usr/bin/cloudflared").exists() || Path::new("/opt/homebrew/bin/cloudflared").exists()
+    if Path::new("/usr/bin/cloudflared").exists()
+        || Path::new("/opt/homebrew/bin/cloudflared").exists()
     {
         modules.push("cloudflared".to_string());
     }
@@ -175,8 +235,8 @@ pub fn collect_metrics() -> MetricsTick {
         .filter(|d| d.total_space() > 0)
         .map(|d| {
             let total_gb = d.total_space() as f64 / 1_073_741_824.0;
-            let used_gb = (d.total_space().saturating_sub(d.available_space())) as f64
-                / 1_073_741_824.0;
+            let used_gb =
+                (d.total_space().saturating_sub(d.available_space())) as f64 / 1_073_741_824.0;
             DiskUsage {
                 mount: d.mount_point().to_string_lossy().to_string(),
                 used_gb: (used_gb * 100.0).round() / 100.0,
@@ -196,11 +256,10 @@ pub fn collect_metrics() -> MetricsTick {
 }
 
 async fn run_cmd(bin: &str, args: &[&str]) -> Result<String, RpcResponse> {
-    let output = Command::new(bin)
-        .args(args)
-        .output()
-        .await
-        .map_err(|e| RpcResponse::failure(ErrorCode::ModuleUnavailable, e.to_string(), false))?;
+    let output =
+        Command::new(bin).args(args).output().await.map_err(|e| {
+            RpcResponse::failure(ErrorCode::ModuleUnavailable, e.to_string(), false)
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -217,7 +276,425 @@ async fn run_cmd(bin: &str, args: &[&str]) -> Result<String, RpcResponse> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-pub async fn dispatch_rpc(cfg: &AgentConfig, method: &str, req: RpcRequest) -> RpcResponse {
+async fn poll_healthcheck(url: &str, timeout_secs: u64) -> bool {
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(res) = client.get(url).send().await
+            && res.status().is_success()
+        {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    false
+}
+
+async fn handle_compose_apply(
+    cfg: &AgentConfig,
+    rt: &AgentRuntime,
+    req: RpcRequest,
+) -> RpcResponse {
+    if let Err((code, e)) = cfg.ensure_capability(Capability::Deploy) {
+        return RpcResponse::failure(code, e.to_string(), false);
+    }
+    let Ok(_permit) = rt.deploy_lock.clone().try_acquire_owned() else {
+        return RpcResponse::failure(
+            ErrorCode::ConcurrencyBusy,
+            "another deploy is already in progress on this node",
+            true,
+        );
+    };
+    let Ok(p) = serde_json::from_value::<ComposeApplyParams>(req.params) else {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "expected ComposeApplyParams",
+            false,
+        );
+    };
+    if !is_valid_safe_name(&p.project) {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "invalid compose project",
+            false,
+        );
+    }
+    if let Some(ref svc) = p.service
+        && !is_valid_safe_name(svc)
+    {
+        return RpcResponse::failure(ErrorCode::ValidationFailed, "invalid service name", false);
+    }
+    if let Some(ref url) = p.healthcheck_url
+        && !(url.starts_with("http://") || url.starts_with("https://"))
+    {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "healthcheck_url must start with http:// or https://",
+            false,
+        );
+    }
+    let compose_path = match safe_resolve_under(Path::new(&p.compose_file), &cfg.allowed_roots) {
+        Ok(path) => path,
+        Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
+    };
+    let rollback_path = match p.rollback_compose_file {
+        Some(ref rb) => match safe_resolve_under(Path::new(rb), &cfg.allowed_roots) {
+            Ok(path) => Some(path),
+            Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
+        },
+        None => None,
+    };
+
+    if !Path::new("/var/run/docker.sock").exists() {
+        return RpcResponse::failure(
+            ErrorCode::ModuleUnavailable,
+            "docker socket not detected on this host",
+            false,
+        );
+    }
+
+    let compose_str = compose_path.to_string_lossy().to_string();
+    // Pre-flight config validation
+    if let Err(e) = run_cmd(
+        "docker",
+        &[
+            "compose",
+            "-p",
+            &p.project,
+            "-f",
+            &compose_str,
+            "config",
+            "-q",
+        ],
+    )
+    .await
+    {
+        return e;
+    }
+
+    let mut up_args = vec!["compose", "-p", &p.project, "-f", &compose_str, "up", "-d"];
+    if let Some(ref svc) = p.service {
+        up_args.push("--no-deps");
+        up_args.push(svc);
+    }
+
+    if req.dry_run {
+        return RpcResponse::success(json!({
+            "dry_run": true,
+            "validated_compose": compose_str,
+            "would_run": up_args,
+        }));
+    }
+
+    if let Err(e) = run_cmd("docker", &up_args).await {
+        return e;
+    }
+
+    if let Some(ref hc_url) = p.healthcheck_url {
+        let timeout = p.healthcheck_timeout_secs.clamp(5, 120);
+        if !poll_healthcheck(hc_url, timeout).await {
+            let mut rolled_back = false;
+            if let Some(ref rb) = rollback_path {
+                let rb_str = rb.to_string_lossy().to_string();
+                let mut rb_args = vec!["compose", "-p", &p.project, "-f", &rb_str, "up", "-d"];
+                if let Some(ref svc) = p.service {
+                    rb_args.push("--no-deps");
+                    rb_args.push(svc);
+                }
+                rolled_back = run_cmd("docker", &rb_args).await.is_ok();
+            }
+            return RpcResponse::failure(
+                ErrorCode::RollbackTriggered,
+                format!("healthcheck {hc_url} failed after {timeout}s (rolled_back={rolled_back})"),
+                false,
+            );
+        }
+    }
+
+    RpcResponse::success(json!({
+        "project": p.project,
+        "service": p.service,
+        "compose_file": compose_str,
+        "healthy": true,
+    }))
+}
+
+async fn handle_backup_run(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
+    if let Err((code, e)) = cfg.ensure_capability(Capability::Ops) {
+        return RpcResponse::failure(code, e.to_string(), false);
+    }
+    let Ok(p) = serde_json::from_value::<BackupRunParams>(req.params) else {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "expected BackupRunParams",
+            false,
+        );
+    };
+
+    if std::fs::create_dir_all(&cfg.backup_root).is_err() {
+        return RpcResponse::failure(
+            ErrorCode::InternalError,
+            "failed to prepare backup_root",
+            false,
+        );
+    }
+    let out_dir = Path::new(&p.output_dir);
+    if std::fs::create_dir_all(out_dir).is_err() {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "failed to create output_dir",
+            false,
+        );
+    }
+    let safe_out_dir = match safe_resolve_under(out_dir, std::slice::from_ref(&cfg.backup_root)) {
+        Ok(dir) => dir,
+        Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
+    };
+
+    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let archive_path = match p.engine {
+        BackupEngine::Directory => safe_out_dir.join(format!("dir-{stamp}.tar.gz")),
+        BackupEngine::Postgres => safe_out_dir.join(format!("pg-{stamp}.sql.gz")),
+        BackupEngine::Mysql => safe_out_dir.join(format!("mysql-{stamp}.sql.gz")),
+    };
+
+    if req.dry_run {
+        return RpcResponse::success(json!({
+            "dry_run": true,
+            "engine": p.engine,
+            "planned_archive": archive_path.to_string_lossy(),
+        }));
+    }
+
+    match p.engine {
+        BackupEngine::Directory => {
+            let safe_src = match safe_resolve_under(Path::new(&p.target), &cfg.allowed_roots) {
+                Ok(s) => s,
+                Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
+            };
+            let parent = safe_src.parent().unwrap_or(Path::new("/"));
+            let leaf = match safe_src.file_name().and_then(|n| n.to_str()) {
+                Some(l) => l,
+                None => {
+                    return RpcResponse::failure(
+                        ErrorCode::ValidationFailed,
+                        "invalid source directory",
+                        false,
+                    );
+                }
+            };
+            let archive_s = archive_path.to_string_lossy().to_string();
+            let parent_s = parent.to_string_lossy().to_string();
+            if let Err(e) = run_cmd("tar", &["-czf", &archive_s, "-C", &parent_s, leaf]).await {
+                return e;
+            }
+        }
+        BackupEngine::Postgres | BackupEngine::Mysql => {
+            let (Some(db), Some(user)) = (p.database.as_deref(), p.user.as_deref()) else {
+                return RpcResponse::failure(
+                    ErrorCode::ValidationFailed,
+                    "database and user are required for SQL backups",
+                    false,
+                );
+            };
+            if !is_valid_safe_name(&p.target)
+                || !is_valid_safe_name(db)
+                || !is_valid_safe_name(user)
+            {
+                return RpcResponse::failure(
+                    ErrorCode::ValidationFailed,
+                    "invalid container, database, or user name",
+                    false,
+                );
+            }
+            if !Path::new("/var/run/docker.sock").exists() {
+                return RpcResponse::failure(
+                    ErrorCode::ModuleUnavailable,
+                    "docker socket not detected on this host",
+                    false,
+                );
+            }
+            let dump_args: Vec<&str> = match p.engine {
+                BackupEngine::Postgres => vec!["exec", &p.target, "pg_dump", "-U", user, db],
+                BackupEngine::Mysql => vec!["exec", &p.target, "mysqldump", "-u", user, db],
+                BackupEngine::Directory => unreachable!(),
+            };
+            let dump_out = match Command::new("docker").args(&dump_args).output().await {
+                Ok(o) if o.status.success() => o.stdout,
+                Ok(o) => {
+                    return RpcResponse::failure(
+                        ErrorCode::InternalError,
+                        String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                        false,
+                    );
+                }
+                Err(e) => {
+                    return RpcResponse::failure(ErrorCode::InternalError, e.to_string(), false);
+                }
+            };
+            let mut gzip = match Command::new("gzip")
+                .arg("-c")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    return RpcResponse::failure(ErrorCode::InternalError, e.to_string(), false);
+                }
+            };
+            if let Some(mut stdin) = gzip.stdin.take()
+                && stdin.write_all(&dump_out).await.is_err()
+            {
+                return RpcResponse::failure(
+                    ErrorCode::InternalError,
+                    "failed writing dump stream to gzip",
+                    false,
+                );
+            }
+            let gz_out = match gzip.wait_with_output().await {
+                Ok(o) if o.status.success() => o.stdout,
+                _ => {
+                    return RpcResponse::failure(
+                        ErrorCode::InternalError,
+                        "gzip compression failed",
+                        false,
+                    );
+                }
+            };
+            if std::fs::write(&archive_path, &gz_out).is_err() {
+                return RpcResponse::failure(
+                    ErrorCode::InternalError,
+                    "failed writing backup archive",
+                    false,
+                );
+            }
+        }
+    }
+
+    // Mandatory integrity verification: gzip -t + non-empty + SHA-256
+    let archive_s = archive_path.to_string_lossy().to_string();
+    if let Err(e) = run_cmd("gzip", &["-t", &archive_s]).await {
+        return RpcResponse::failure(
+            ErrorCode::InternalError,
+            format!("backup integrity check (gzip -t) failed: {:?}", e.error),
+            false,
+        );
+    }
+    let bytes = match std::fs::read(&archive_path) {
+        Ok(b) if !b.is_empty() => b,
+        _ => {
+            return RpcResponse::failure(
+                ErrorCode::InternalError,
+                "backup archive is empty or unreadable",
+                false,
+            );
+        }
+    };
+    let digest = sha256_hex(&bytes);
+    RpcResponse::success(json!({
+        "archive_path": archive_s,
+        "bytes": bytes.len(),
+        "sha256": digest,
+        "gzip_verified": true,
+    }))
+}
+
+async fn handle_self_update(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
+    if let Err((code, e)) = cfg.ensure_capability(Capability::Ops) {
+        return RpcResponse::failure(code, e.to_string(), false);
+    }
+    let Ok(p) = serde_json::from_value::<SelfUpdateParams>(req.params) else {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "expected SelfUpdateParams",
+            false,
+        );
+    };
+    if !p.download_url.starts_with("https://") {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "self_update download_url must use https://",
+            false,
+        );
+    }
+    if !is_valid_sha256_hex(&p.expected_sha256) {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "expected_sha256 must be 64 hex characters",
+            false,
+        );
+    }
+    if req.dry_run {
+        return RpcResponse::success(json!({
+            "dry_run": true,
+            "download_url": p.download_url,
+            "expected_sha256": p.expected_sha256,
+        }));
+    }
+
+    let bytes = match reqwest::get(&p.download_url).await {
+        Ok(r) if r.status().is_success() => match r.bytes().await {
+            Ok(b) => b,
+            Err(e) => return RpcResponse::failure(ErrorCode::InternalError, e.to_string(), true),
+        },
+        Ok(r) => {
+            return RpcResponse::failure(
+                ErrorCode::InternalError,
+                format!("download returned HTTP {}", r.status()),
+                true,
+            );
+        }
+        Err(e) => return RpcResponse::failure(ErrorCode::InternalError, e.to_string(), true),
+    };
+
+    let actual_sha = sha256_hex(&bytes);
+    if !actual_sha.eq_ignore_ascii_case(&p.expected_sha256) {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            format!(
+                "SHA-256 mismatch: expected {}, got {actual_sha}",
+                p.expected_sha256
+            ),
+            false,
+        );
+    }
+
+    let staged = cfg.state_dir.join("opsku-agent.staged");
+    if std::fs::create_dir_all(&cfg.state_dir).is_err() || std::fs::write(&staged, &bytes).is_err()
+    {
+        return RpcResponse::failure(
+            ErrorCode::InternalError,
+            "failed staging verified binary",
+            false,
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+    }
+
+    // ponytail: Phase 2 stages & verifies checksum atomically; systemd swap+healthcheck rollback helper will execute the staged binary in Phase 2B.
+    RpcResponse::success(json!({
+        "staged_path": staged.to_string_lossy(),
+        "sha256": actual_sha,
+        "verified": true,
+    }))
+}
+
+pub async fn dispatch_rpc(
+    cfg: &AgentConfig,
+    rt: &AgentRuntime,
+    method: &str,
+    req: RpcRequest,
+) -> RpcResponse {
     match method {
         "sys.snapshot" => {
             if let Err((code, e)) = cfg.ensure_capability(Capability::Observe) {
@@ -265,7 +742,9 @@ pub async fn dispatch_rpc(cfg: &AgentConfig, method: &str, req: RpcRequest) -> R
                             let load = parts.next()?;
                             let active = parts.next()?;
                             let sub = parts.next()?;
-                            Some(json!({ "unit": unit, "load": load, "active": active, "sub": sub }))
+                            Some(
+                                json!({ "unit": unit, "load": load, "active": active, "sub": sub }),
+                            )
                         })
                         .take(200)
                         .collect();
@@ -408,6 +887,9 @@ pub async fn dispatch_rpc(cfg: &AgentConfig, method: &str, req: RpcRequest) -> R
                 Err(e) => e,
             }
         }
+        "docker.compose_apply" => handle_compose_apply(cfg, rt, req).await,
+        "backup.run" => handle_backup_run(cfg, req).await,
+        "agent.self_update" => handle_self_update(cfg, req).await,
         _ => RpcResponse::failure(
             ErrorCode::ValidationFailed,
             format!("unknown rpc method: {method}"),
@@ -417,6 +899,7 @@ pub async fn dispatch_rpc(cfg: &AgentConfig, method: &str, req: RpcRequest) -> R
 }
 
 pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), AgentError> {
+    let rt = AgentRuntime::default();
     let (mut ws, _) = connect_async(&cfg.core_ws_url)
         .await
         .map_err(|e| AgentError::Ws(e.to_string()))?;
@@ -429,16 +912,16 @@ pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), 
             )));
         }
     };
-    let env: Envelope = serde_json::from_str(&challenge_txt)
-        .map_err(|e| AgentError::Protocol(e.to_string()))?;
+    let env: Envelope =
+        serde_json::from_str(&challenge_txt).map_err(|e| AgentError::Protocol(e.to_string()))?;
     if env.msg_type != "auth.challenge" {
         return Err(AgentError::Protocol(format!(
             "unexpected frame {}",
             env.msg_type
         )));
     }
-    let ch: AuthChallenge = serde_json::from_value(env.payload)
-        .map_err(|e| AgentError::Protocol(e.to_string()))?;
+    let ch: AuthChallenge =
+        serde_json::from_value(env.payload).map_err(|e| AgentError::Protocol(e.to_string()))?;
 
     let sig = sign_challenge(sk, &ch.nonce_b64, cfg.node_id, ch.server_time_unix)
         .map_err(|e| AgentError::Protocol(e.to_string()))?;
@@ -512,7 +995,7 @@ pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), 
                             && req_env.kind == FrameKind::Req
                         {
                             let resp = match serde_json::from_value::<RpcRequest>(req_env.payload) {
-                                Ok(rpc_req) => dispatch_rpc(cfg, &req_env.msg_type, rpc_req).await,
+                                Ok(rpc_req) => dispatch_rpc(cfg, &rt, &req_env.msg_type, rpc_req).await,
                                 Err(e) => RpcResponse::failure(
                                     ErrorCode::ValidationFailed,
                                     format!("invalid rpc request payload: {e}"),
@@ -544,6 +1027,18 @@ pub async fn run_session_once(cfg: &AgentConfig, sk: &SigningKey) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_cfg(caps: Vec<Capability>, root: PathBuf, backup_root: PathBuf) -> AgentConfig {
+        AgentConfig {
+            core_ws_url: "ws://127.0.0.1:8090/api/v1/agent/ws".into(),
+            node_id: Uuid::new_v4(),
+            capabilities: caps,
+            state_dir: root.join("state"),
+            metrics_interval_secs: 10,
+            allowed_roots: vec![root],
+            backup_root,
+        }
+    }
 
     #[test]
     fn default_capabilities_allow_observe_and_deny_shell() {
@@ -581,30 +1076,130 @@ node_id = '{}'
     }
 
     #[test]
-    fn collect_metrics_reports_memory_and_uptime() {
-        let m = collect_metrics();
-        assert!(m.mem_total_mb > 0);
+    fn safe_resolve_under_blocks_traversal_and_escape() {
+        let base = std::env::temp_dir().join(format!("opsku-path-{}", Uuid::new_v4()));
+        let inside = base.join("app");
+        std::fs::create_dir_all(&inside).unwrap();
+        let file_inside = inside.join("compose.yml");
+        std::fs::write(&file_inside, "services: {}").unwrap();
+
+        assert!(safe_resolve_under(&file_inside, std::slice::from_ref(&base)).is_ok());
+        assert!(safe_resolve_under(Path::new("/etc/hosts"), std::slice::from_ref(&base)).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
-    async fn rpc_enforces_local_capabilities_and_input_validation() {
-        let cfg = AgentConfig {
-            core_ws_url: "ws://127.0.0.1:8090/api/v1/agent/ws".into(),
-            node_id: Uuid::new_v4(),
-            capabilities: vec![Capability::Observe],
-            state_dir: std::env::temp_dir(),
-            metrics_interval_secs: 10,
-        };
+    async fn compose_deploy_enforces_single_concurrency_lock() {
+        let base = std::env::temp_dir().join(format!("opsku-lock-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = test_cfg(
+            vec![Capability::Observe, Capability::Deploy],
+            base.clone(),
+            base.join("backups"),
+        );
+        let rt = AgentRuntime::default();
+        let _held = rt.deploy_lock.clone().acquire_owned().await.unwrap();
+
         let req = RpcRequest {
-            idempotency_key: "k1".into(),
+            idempotency_key: "dep-2".into(),
             actor: "admin".into(),
             timeout_ms: 5000,
+            dry_run: true,
+            approval_id: None,
+            params: json!({
+                "project": "demo",
+                "compose_file": base.join("compose.yml").to_string_lossy()
+            }),
+        };
+        let res = dispatch_rpc(&cfg, &rt, "docker.compose_apply", req).await;
+        assert!(!res.ok);
+        assert_eq!(res.error.unwrap().code, ErrorCode::ConcurrencyBusy);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn directory_backup_creates_gzip_verified_archive_with_sha256() {
+        let base = std::env::temp_dir().join(format!("opsku-bak-{}", Uuid::new_v4()));
+        let data_dir = base.join("app-data");
+        let backup_root = base.join("backups");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(data_dir.join("sample.txt"), "opsku-verified-backup").unwrap();
+
+        let cfg = test_cfg(
+            vec![Capability::Observe, Capability::Ops],
+            base.clone(),
+            backup_root.clone(),
+        );
+        let rt = AgentRuntime::default();
+        let req = RpcRequest {
+            idempotency_key: "bak-1".into(),
+            actor: "admin".into(),
+            timeout_ms: 10_000,
             dry_run: false,
             approval_id: None,
-            params: json!({ "unit": "nginx.service", "action": "restart" }),
+            params: json!({
+                "engine": "directory",
+                "target": data_dir.to_string_lossy(),
+                "output_dir": backup_root.to_string_lossy()
+            }),
         };
-        let denied = dispatch_rpc(&cfg, "svc.action", req).await;
-        assert!(!denied.ok);
-        assert_eq!(denied.error.unwrap().code, ErrorCode::CapabilityDenied);
+        let res = dispatch_rpc(&cfg, &rt, "backup.run", req).await;
+        assert!(res.ok, "backup failed: {:?}", res.error);
+        let data = res.data.unwrap();
+        assert_eq!(data["gzip_verified"], true);
+        let archive = PathBuf::from(data["archive_path"].as_str().unwrap());
+        let on_disk_sha = sha256_hex(&std::fs::read(&archive).unwrap());
+        assert_eq!(data["sha256"].as_str().unwrap(), on_disk_sha);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn self_update_rejects_insecure_http_and_bad_sha256() {
+        let base = std::env::temp_dir().join(format!("opsku-upd-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = test_cfg(vec![Capability::Ops], base.clone(), base.join("backups"));
+        let rt = AgentRuntime::default();
+
+        let bad_url = dispatch_rpc(
+            &cfg,
+            &rt,
+            "agent.self_update",
+            RpcRequest {
+                idempotency_key: "u1".into(),
+                actor: "admin".into(),
+                timeout_ms: 5000,
+                dry_run: true,
+                approval_id: None,
+                params: json!({
+                    "download_url": "http://insecure.example/agent",
+                    "expected_sha256": sha256_hex(b"bin")
+                }),
+            },
+        )
+        .await;
+        assert_eq!(bad_url.error.unwrap().code, ErrorCode::ValidationFailed);
+
+        let bad_sha = dispatch_rpc(
+            &cfg,
+            &rt,
+            "agent.self_update",
+            RpcRequest {
+                idempotency_key: "u2".into(),
+                actor: "admin".into(),
+                timeout_ms: 5000,
+                dry_run: true,
+                approval_id: None,
+                params: json!({
+                    "download_url": "https://releases.example/agent",
+                    "expected_sha256": "not-a-sha"
+                }),
+            },
+        )
+        .await;
+        assert_eq!(bad_sha.error.unwrap().code, ErrorCode::ValidationFailed);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

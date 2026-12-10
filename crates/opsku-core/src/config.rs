@@ -33,7 +33,9 @@ pub struct CoreConfig {
 }
 
 fn validate_secret(raw: Option<String>, min_len: usize) -> Option<String> {
-    let val = raw.map(|v| v.trim().to_string()).filter(|v| v.len() >= min_len)?;
+    let val = raw
+        .map(|v| v.trim().to_string())
+        .filter(|v| v.len() >= min_len)?;
     let lower = val.to_ascii_lowercase();
     if FORBIDDEN_PLACEHOLDERS.iter().any(|bad| lower.contains(bad)) {
         return None;
@@ -104,7 +106,10 @@ mod tests {
             Err(ConfigError::MissingOrWeakSigningKey)
         ));
         assert!(matches!(
-            load(&[("OPSKU_SIGNING_KEY", "please-changeme-in-production-1234567890")]),
+            load(&[(
+                "OPSKU_SIGNING_KEY",
+                "please-changeme-in-production-1234567890"
+            )]),
             Err(ConfigError::MissingOrWeakSigningKey)
         ));
         assert!(matches!(

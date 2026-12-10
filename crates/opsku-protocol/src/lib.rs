@@ -223,12 +223,59 @@ fn default_log_tail() -> u32 {
     100
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposeApplyParams {
+    pub project: String,
+    pub compose_file: String,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub healthcheck_url: Option<String>,
+    #[serde(default = "default_hc_timeout")]
+    pub healthcheck_timeout_secs: u64,
+    #[serde(default)]
+    pub rollback_compose_file: Option<String>,
+}
+
+fn default_hc_timeout() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupEngine {
+    Directory,
+    Postgres,
+    Mysql,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupRunParams {
+    pub engine: BackupEngine,
+    pub target: String,
+    #[serde(default)]
+    pub database: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    pub output_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfUpdateParams {
+    pub download_url: String,
+    pub expected_sha256: String,
+}
+
 pub fn is_valid_safe_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && !s.starts_with('-')
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub fn is_destructive_rpc(method: &str, params: &serde_json::Value) -> bool {
@@ -241,7 +288,7 @@ pub fn is_destructive_rpc(method: &str, params: &serde_json::Value) -> bool {
             params.get("action").and_then(|v| v.as_str()),
             Some("stop" | "restart" | "remove")
         ),
-        "docker.compose_down" | "fw.apply" => true,
+        "docker.compose_apply" | "docker.compose_down" | "agent.self_update" | "fw.apply" => true,
         _ => false,
     }
 }
@@ -333,12 +380,14 @@ mod tests {
     }
 
     #[test]
-    fn safe_name_rejects_flags_and_shell_metacharacters() {
+    fn safe_name_and_sha256_validation() {
         assert!(is_valid_safe_name("nginx.service"));
         assert!(is_valid_safe_name("opsku-agent@1.service"));
         assert!(!is_valid_safe_name("-rf"));
         assert!(!is_valid_safe_name("nginx;rm -rf /"));
         assert!(!is_valid_safe_name("../etc/passwd"));
+        assert!(is_valid_sha256_hex(&sha256_hex(b"hello")));
+        assert!(!is_valid_sha256_hex("short"));
     }
 
     #[test]

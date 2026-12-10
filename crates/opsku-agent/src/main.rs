@@ -13,7 +13,9 @@ async fn main() {
     if args.get(1).map(String::as_str) == Some("enroll") {
         // Usage: opsku-agent enroll <core_http_url> <token> [config_path] [state_dir]
         let (Some(core_url), Some(token)) = (args.get(2), args.get(3)) else {
-            eprintln!("Usage: opsku-agent enroll <core_http_url> <token> [config_path] [state_dir]");
+            eprintln!(
+                "Usage: opsku-agent enroll <core_http_url> <token> [config_path] [state_dir]"
+            );
             std::process::exit(2);
         };
         let cfg_path = PathBuf::from(

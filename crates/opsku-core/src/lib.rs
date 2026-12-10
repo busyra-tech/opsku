@@ -200,7 +200,10 @@ async fn create_node(
     let node_id = Uuid::new_v4();
     let now = Utc::now();
     let expires_at = (now + Duration::minutes(10)).to_rfc3339();
-    let raw_token = format!("opsku_enr_{}", generate_nonce_b64().replace(['+', '/', '='], ""));
+    let raw_token = format!(
+        "opsku_enr_{}",
+        generate_nonce_b64().replace(['+', '/', '='], "")
+    );
     let token_hash = sha256_hex(raw_token.as_bytes());
 
     let mut tx = match state.db.begin().await {
@@ -291,8 +294,10 @@ async fn list_nodes(State(state): State<AppState>, headers: HeaderMap) -> impl I
     let items: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
-            let caps: serde_json::Value = serde_json::from_str(r.get("capabilities_json")).unwrap_or(json!([]));
-            let mods: serde_json::Value = serde_json::from_str(r.get("detected_modules_json")).unwrap_or(json!([]));
+            let caps: serde_json::Value =
+                serde_json::from_str(r.get("capabilities_json")).unwrap_or(json!([]));
+            let mods: serde_json::Value =
+                serde_json::from_str(r.get("detected_modules_json")).unwrap_or(json!([]));
             let metrics: Option<serde_json::Value> = r
                 .get::<Option<String>, _>("last_metrics_json")
                 .and_then(|s| serde_json::from_str(&s).ok());
@@ -795,10 +800,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(create_res.status(), StatusCode::CREATED);
-        let created: serde_json::Value = serde_json::from_slice(
-            &create_res.into_body().collect().await.unwrap().to_bytes(),
-        )
-        .unwrap();
+        let created: serde_json::Value =
+            serde_json::from_slice(&create_res.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
         let node_id = Uuid::parse_str(created["node_id"].as_str().unwrap()).unwrap();
         let raw_token = created["enrollment_token"].as_str().unwrap().to_string();
 

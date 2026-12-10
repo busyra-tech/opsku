@@ -5,9 +5,10 @@ use futures_util::{SinkExt, StreamExt};
 use opsku_protocol::{
     AgentHello, AuthChallenge, AuthProve, BackupEngine, BackupRunParams, Capability,
     ComposeApplyParams, DiskUsage, DockerActionParams, DockerLogsParams, EnrollRequest,
-    EnrollResponse, Envelope, ErrorCode, FrameKind, MAX_LOG_TAIL_LINES, MetricsTick, RpcRequest,
-    RpcResponse, SelfUpdateParams, SvcActionParams, is_valid_safe_name, is_valid_sha256_hex,
-    sha256_hex, sign_challenge,
+    EnrollResponse, Envelope, ErrorCode, FrameKind, FwAllowTempParams, FwRevokeParams,
+    MAX_LOG_TAIL_LINES, MetricsTick, RpcRequest, RpcResponse, SelfUpdateParams, SvcActionParams,
+    is_valid_safe_name, is_valid_sha256_hex, render_nft_whitelist_rules, sha256_hex,
+    sign_challenge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -689,6 +690,120 @@ async fn handle_self_update(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
     }))
 }
 
+async fn handle_fw_allow_temp(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
+    if let Err((code, e)) = cfg.ensure_capability(Capability::Ops) {
+        return RpcResponse::failure(code, e.to_string(), false);
+    }
+    let Ok(p) = serde_json::from_value::<FwAllowTempParams>(req.params) else {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "expected FwAllowTempParams",
+            false,
+        );
+    };
+    let rules = match render_nft_whitelist_rules(&p) {
+        Ok(r) => r,
+        Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
+    };
+    let ttl_secs = p.ttl_secs.clamp(60, 86_400);
+    let expires_at = (Utc::now() + chrono::Duration::seconds(ttl_secs as i64)).to_rfc3339();
+    let table_name = format!("opsku_fw_{}", p.rule_name.replace('-', "_"));
+
+    if req.dry_run {
+        return RpcResponse::success(json!({
+            "dry_run": true,
+            "table": table_name,
+            "ttl_secs": ttl_secs,
+            "expires_at": expires_at,
+            "nft_rules": rules,
+        }));
+    }
+
+    let nft_bin = if Path::new("/usr/sbin/nft").exists() {
+        "/usr/sbin/nft"
+    } else if Path::new("/sbin/nft").exists() {
+        "/sbin/nft"
+    } else {
+        return RpcResponse::failure(
+            ErrorCode::ModuleUnavailable,
+            "nftables binary not detected on this host",
+            false,
+        );
+    };
+
+    if std::fs::create_dir_all(&cfg.state_dir).is_err() {
+        return RpcResponse::failure(ErrorCode::InternalError, "cannot prepare state_dir", false);
+    }
+    let rule_file = cfg.state_dir.join(format!("{table_name}.nft"));
+    if std::fs::write(&rule_file, &rules).is_err() {
+        return RpcResponse::failure(ErrorCode::InternalError, "failed writing nft file", false);
+    }
+    let rule_s = rule_file.to_string_lossy().to_string();
+    if let Err(e) = run_cmd(nft_bin, &["--check", "--file", &rule_s]).await {
+        return e;
+    }
+    let _ = run_cmd(nft_bin, &["delete", "table", "inet", &table_name]).await;
+    if let Err(e) = run_cmd(nft_bin, &["--file", &rule_s]).await {
+        return e;
+    }
+
+    // Auto-revoke timer guarantees temporary firewall access never lingers past TTL.
+    let bin_owned = nft_bin.to_string();
+    let tbl_owned = table_name.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(ttl_secs)).await;
+        let _ = Command::new(&bin_owned)
+            .args(["delete", "table", "inet", &tbl_owned])
+            .output()
+            .await;
+    });
+
+    RpcResponse::success(json!({
+        "table": table_name,
+        "ttl_secs": ttl_secs,
+        "expires_at": expires_at,
+        "applied": true,
+    }))
+}
+
+async fn handle_fw_revoke(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
+    if let Err((code, e)) = cfg.ensure_capability(Capability::Ops) {
+        return RpcResponse::failure(code, e.to_string(), false);
+    }
+    let Ok(p) = serde_json::from_value::<FwRevokeParams>(req.params) else {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "expected FwRevokeParams",
+            false,
+        );
+    };
+    if !is_valid_safe_name(&p.rule_name) || p.rule_name.contains('.') || p.rule_name.contains('@') {
+        return RpcResponse::failure(ErrorCode::ValidationFailed, "invalid rule_name", false);
+    }
+    let table_name = format!("opsku_fw_{}", p.rule_name.replace('-', "_"));
+    if req.dry_run {
+        return RpcResponse::success(json!({
+            "dry_run": true,
+            "would_delete_table": table_name,
+        }));
+    }
+    let nft_bin = if Path::new("/usr/sbin/nft").exists() {
+        "/usr/sbin/nft"
+    } else if Path::new("/sbin/nft").exists() {
+        "/sbin/nft"
+    } else {
+        return RpcResponse::failure(
+            ErrorCode::ModuleUnavailable,
+            "nftables binary not detected on this host",
+            false,
+        );
+    };
+    match run_cmd(nft_bin, &["delete", "table", "inet", &table_name]).await {
+        Ok(_) => RpcResponse::success(json!({ "table": table_name, "revoked": true })),
+        Err(e) => e,
+    }
+}
+
 pub async fn dispatch_rpc(
     cfg: &AgentConfig,
     rt: &AgentRuntime,
@@ -890,6 +1005,8 @@ pub async fn dispatch_rpc(
         "docker.compose_apply" => handle_compose_apply(cfg, rt, req).await,
         "backup.run" => handle_backup_run(cfg, req).await,
         "agent.self_update" => handle_self_update(cfg, req).await,
+        "fw.allow_temp" => handle_fw_allow_temp(cfg, req).await,
+        "fw.revoke" => handle_fw_revoke(cfg, req).await,
         _ => RpcResponse::failure(
             ErrorCode::ValidationFailed,
             format!("unknown rpc method: {method}"),

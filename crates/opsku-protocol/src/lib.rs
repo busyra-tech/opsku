@@ -266,6 +266,80 @@ pub struct SelfUpdateParams {
     pub expected_sha256: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FwAllowTempParams {
+    pub rule_name: String,
+    pub iface: String,
+    pub dest_ip: String,
+    pub port: u16,
+    pub source_ips: Vec<String>,
+    #[serde(default = "default_fw_ttl_secs")]
+    pub ttl_secs: u64,
+}
+
+fn default_fw_ttl_secs() -> u64 {
+    14_400
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FwRevokeParams {
+    pub rule_name: String,
+}
+
+pub fn is_valid_ipv4_or_cidr(s: &str) -> bool {
+    if let Some((ip, prefix)) = s.split_once('/') {
+        ip.parse::<std::net::Ipv4Addr>().is_ok() && prefix.parse::<u8>().is_ok_and(|p| p <= 32)
+    } else {
+        s.parse::<std::net::Ipv4Addr>().is_ok()
+    }
+}
+
+pub fn render_nft_whitelist_rules(p: &FwAllowTempParams) -> Result<String, String> {
+    if !is_valid_safe_name(&p.rule_name) || p.rule_name.contains('.') || p.rule_name.contains('@') {
+        return Err("invalid rule_name (alphanumeric, hyphen, underscore only)".into());
+    }
+    if !is_valid_safe_name(&p.iface) {
+        return Err("invalid network interface name".into());
+    }
+    if p.dest_ip.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err("dest_ip must be a valid IPv4 address".into());
+    }
+    if p.port == 0 {
+        return Err("port must be 1..=65535".into());
+    }
+    if p.source_ips.is_empty() || p.source_ips.len() > 16 {
+        return Err("source_ips must contain 1..=16 valid IPv4/CIDR entries".into());
+    }
+    for src in &p.source_ips {
+        if !is_valid_ipv4_or_cidr(src) {
+            return Err(format!("invalid source IPv4/CIDR: {src}"));
+        }
+    }
+    let table_suffix = p.rule_name.replace('-', "_");
+    let sources = p.source_ips.join(", ");
+    Ok([
+        format!("table inet opsku_fw_{table_suffix} {{"),
+        "    chain ingress {".to_string(),
+        "        type filter hook prerouting priority -110; policy accept;".to_string(),
+        format!(
+            "        iifname \"{}\" ip daddr {} tcp dport {} ip saddr {{ {sources} }} counter accept comment \"opsku temp allow\"",
+            p.iface, p.dest_ip, p.port
+        ),
+        format!(
+            "        iifname \"{}\" ip daddr {} tcp dport {} counter drop comment \"opsku deny other ipv4\"",
+            p.iface, p.dest_ip, p.port
+        ),
+        format!(
+            "        iifname \"{}\" meta nfproto ipv6 tcp dport {} counter drop comment \"opsku deny public ipv6\"",
+            p.iface, p.port
+        ),
+        "    }".to_string(),
+        "}".to_string(),
+        String::new(),
+    ]
+    .join("\n"))
+}
+
 pub fn is_valid_safe_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
@@ -288,7 +362,12 @@ pub fn is_destructive_rpc(method: &str, params: &serde_json::Value) -> bool {
             params.get("action").and_then(|v| v.as_str()),
             Some("stop" | "restart" | "remove")
         ),
-        "docker.compose_apply" | "docker.compose_down" | "agent.self_update" | "fw.apply" => true,
+        "docker.compose_apply"
+        | "docker.compose_down"
+        | "agent.self_update"
+        | "fw.apply"
+        | "fw.allow_temp"
+        | "fw.revoke" => true,
         _ => false,
     }
 }
@@ -402,5 +481,28 @@ mod tests {
         assert_eq!(parsed.v, PROTOCOL_VERSION);
         assert_eq!(parsed.kind, FrameKind::Event);
         assert_eq!(parsed.msg_type, "agent.hello");
+    }
+
+    #[test]
+    fn nft_whitelist_renderer_validates_and_generates_prerouting_rules() {
+        let p = FwAllowTempParams {
+            rule_name: "mysql_office".into(),
+            iface: "eth0".into(),
+            dest_ip: "146.190.102.140".into(),
+            port: 9999,
+            source_ips: vec!["115.85.78.34".into(), "203.153.107.146".into()],
+            ttl_secs: 3600,
+        };
+        let rendered = render_nft_whitelist_rules(&p).expect("valid rules");
+        assert!(rendered.contains("table inet opsku_fw_mysql_office"));
+        assert!(rendered.contains("priority -110"));
+        assert!(rendered.contains("115.85.78.34, 203.153.107.146"));
+        assert!(rendered.contains("counter drop"));
+
+        let bad = FwAllowTempParams {
+            source_ips: vec!["not-an-ip; drop".into()],
+            ..p
+        };
+        assert!(render_nft_whitelist_rules(&bad).is_err());
     }
 }

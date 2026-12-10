@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>OpsKu Control Plane</title>
+  <style>
+    :root { --bg:#0b0f14; --panel:#121821; --border:#233044; --text:#e6edf3; --muted:#8b9bb4; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --accent:#38bdf8; }
+    * { box-sizing:border-box; }
+    body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); }
+    header { display:flex; align-items:center; justify-content:space-between; padding:14px 20px; border-bottom:1px solid var(--border); background:var(--panel); }
+    .brand { display:flex; align-items:center; gap:10px; font-weight:700; letter-spacing:.3px; }
+    main { max-width:1080px; margin:20px auto; padding:0 16px; display:grid; gap:16px; }
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; }
+    .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+    input, select, button { background:#0d131b; color:var(--text); border:1px solid var(--border); border-radius:7px; padding:8px 10px; font:inherit; }
+    button { background:var(--accent); color:#04111d; font-weight:600; border:none; cursor:pointer; }
+    button.sec { background:#1d2838; color:var(--text); border:1px solid var(--border); }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; background:#1d2838; }
+    .online { color:var(--ok); } .offline,.pending { color:var(--warn); } .prod { color:var(--err); }
+    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(300px,1fr)); gap:12px; margin-top:12px; }
+    pre { background:#070a0e; border:1px solid var(--border); border-radius:8px; padding:10px; overflow:auto; max-height:240px; font-size:12px; }
+    .muted { color:var(--muted); font-size:12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
+      <span>OpsKu Core</span>
+    </div>
+    <div class="row">
+      <input id="tok" type="password" placeholder="OPSKU_ADMIN_TOKEN" style="width:240px" />
+      <button onclick="saveToken()">Connect</button>
+    </div>
+  </header>
+  <main>
+    <section class="card">
+      <div class="row" style="justify-content:space-between">
+        <strong>Enroll New Node</strong>
+        <span class="muted">Zero inbound ports · Ed25519 identity</span>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <input id="nodeName" placeholder="server name (e.g. sbt-prod)" />
+        <select id="nodeEnv"><option value="dev">dev</option><option value="staging">staging</option><option value="prod">prod</option></select>
+        <button onclick="createNode()">Issue 10m Token</button>
+      </div>
+      <pre id="enrollOut" style="display:none"></pre>
+    </section>
+    <section class="card">
+      <div class="row" style="justify-content:space-between">
+        <strong>Fleet Nodes</strong>
+        <button class="sec" onclick="loadNodes()">Refresh</button>
+      </div>
+      <div id="nodes" class="grid"></div>
+      <pre id="rpcOut" style="display:none;margin-top:12px"></pre>
+    </section>
+  </main>
+  <script>
+    const $ = id => document.getElementById(id);
+    const getTok = () => sessionStorage.getItem('opsku_tok') || '';
+    $('tok').value = getTok();
+    function saveToken(){ sessionStorage.setItem('opsku_tok', $('tok').value.trim()); loadNodes(); }
+    async function api(path, opts={}){
+      const r = await fetch(path, { ...opts, headers: { 'authorization': 'Bearer ' + getTok(), 'content-type': 'application/json', ...(opts.headers||{}) } });
+      return { status: r.status, body: await r.json().catch(()=>({})) };
+    }
+    async function createNode(){
+      const res = await api('/api/v1/nodes', { method:'POST', body: JSON.stringify({ name: $('nodeName').value, env: $('nodeEnv').value }) });
+      $('enrollOut').style.display = 'block';
+      $('enrollOut').textContent = res.status === 201
+        ? `node_id: ${res.body.node_id}\nenroll: opsku-agent enroll ${location.origin} ${res.body.enrollment_token}`
+        : JSON.stringify(res.body, null, 2);
+      loadNodes();
+    }
+    async function runSnap(id){
+      const res = await api(`/api/v1/nodes/${id}/rpc`, { method:'POST', body: JSON.stringify({ method:'sys.snapshot' }) });
+      $('rpcOut').style.display = 'block';
+      $('rpcOut').textContent = JSON.stringify(res.body, null, 2);
+    }
+    async function loadNodes(){
+      if (!getTok()) return;
+      const res = await api('/api/v1/nodes');
+      if (res.status !== 200) { $('nodes').innerHTML = `<div class="muted">HTTP ${res.status}</div>`; return; }
+      $('nodes').innerHTML = (res.body.nodes||[]).map(n => {
+        const m = n.last_metrics;
+        const stats = m ? `CPU ${m.cpu_pct.toFixed(1)}% · RAM ${m.mem_used_mb}/${m.mem_total_mb} MB` : 'no telemetry yet';
+        return `<div class="card">
+          <div class="row" style="justify-content:space-between"><strong>${n.name}</strong><span class="badge ${n.status}">${n.status}</span></div>
+          <div class="row" style="margin:6px 0"><span class="badge ${n.env}">${n.env}</span><span class="muted">v${n.agent_version||'-'}</span></div>
+          <div class="muted">modules: ${(n.detected_modules||[]).join(', ')||'none'}</div>
+          <div class="muted">caps: ${(n.capabilities||[]).join(', ')}</div>
+          <div class="muted" style="margin:6px 0">${stats}</div>
+          <button class="sec" onclick="runSnap('${n.id}')">Snapshot</button>
+        </div>`;
+      }).join('') || '<div class="muted">No nodes enrolled yet.</div>';
+    }
+    if (getTok()) loadNodes();
+  </script>
+</body>
+</html>

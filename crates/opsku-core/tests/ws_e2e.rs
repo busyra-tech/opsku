@@ -194,6 +194,92 @@ async fn full_enroll_ws_rpc_capability_prod_guard_and_backup_e2e() {
     assert_eq!(data["gzip_verified"], true);
     assert!(PathBuf::from(data["archive_path"].as_str().unwrap()).exists());
 
+    // 5. fw.allow_temp dry_run over WS renders nftables prerouting whitelist
+    let fw_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/nodes/{node_id}/rpc"))
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "method": "fw.allow_temp",
+                        "idempotency_key": "fw-dry-1",
+                        "dry_run": true,
+                        "params": {
+                            "rule_name": "mysql_office",
+                            "iface": "eth0",
+                            "dest_ip": "146.190.102.140",
+                            "port": 9999,
+                            "source_ips": ["115.85.78.34", "203.153.107.146"],
+                            "ttl_secs": 3600
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fw_res.status(), StatusCode::OK);
+    let fw_body: RpcResponse =
+        serde_json::from_slice(&fw_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(fw_body.ok, "fw dry_run failed: {:?}", fw_body.error);
+    assert!(
+        fw_body.data.unwrap()["nft_rules"]
+            .as_str()
+            .unwrap()
+            .contains("115.85.78.34, 203.153.107.146")
+    );
+
+    // 6. Prometheus /metrics requires auth and exports live node gauges
+    let prom_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prom_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let prom_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prom_res.status(), StatusCode::OK);
+    let prom_txt = String::from_utf8(
+        prom_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prom_txt.contains("opsku_nodes_total{status=\"online\"} 1"));
+    assert!(prom_txt.contains("opsku_node_memory_total_mb{node=\"nat-prod-1\",env=\"prod\"}"));
+
+    // 7. Embedded single-binary UI serves 200 HTML
+    let ui_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ui_res.status(), StatusCode::OK);
+
     let audit_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_logs WHERE node_id = ?")
         .bind(node_id.to_string())
         .fetch_one(&db)

@@ -7,7 +7,7 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{Html, IntoResponse},
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -139,6 +139,8 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(index_ui))
+        .route("/metrics", get(prometheus_metrics))
         .route("/api/v1/health", get(health))
         .route("/api/v1/agent/enroll", post(enroll_agent))
         .route("/api/v1/agent/ws", get(agent_ws))
@@ -155,6 +157,101 @@ fn check_admin_auth(headers: &HeaderMap, expected: &str) -> bool {
         return false;
     };
     token.as_bytes().ct_eq(expected.as_bytes()).into()
+}
+
+async fn index_ui() -> Html<&'static str> {
+    Html(include_str!("ui.html"))
+}
+
+fn prom_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "")
+}
+
+async fn prometheus_metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !check_admin_auth(&headers, &state.admin_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [("content-type", "text/plain; charset=utf-8")],
+            "unauthorized\n".to_string(),
+        );
+    }
+
+    let mut out = String::new();
+    out.push_str("# HELP opsku_nodes_total Registered nodes by status\n");
+    out.push_str("# TYPE opsku_nodes_total gauge\n");
+
+    let node_rows =
+        sqlx::query("SELECT name, env, status, last_metrics_json FROM nodes ORDER BY name ASC")
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
+
+    let mut by_status: HashMap<String, usize> = HashMap::new();
+    let mut node_gauges = String::new();
+    for r in &node_rows {
+        let status: String = r.get("status");
+        *by_status.entry(status).or_default() += 1;
+        let name = prom_escape(r.get("name"));
+        let env = prom_escape(r.get("env"));
+        if let Some(raw) = r.get::<Option<String>, _>("last_metrics_json")
+            && let Ok(m) = serde_json::from_str::<MetricsTick>(&raw)
+        {
+            node_gauges.push_str(&format!(
+                "opsku_node_cpu_percent{{node=\"{name}\",env=\"{env}\"}} {:.2}\n",
+                m.cpu_pct
+            ));
+            node_gauges.push_str(&format!(
+                "opsku_node_memory_used_mb{{node=\"{name}\",env=\"{env}\"}} {}\n",
+                m.mem_used_mb
+            ));
+            node_gauges.push_str(&format!(
+                "opsku_node_memory_total_mb{{node=\"{name}\",env=\"{env}\"}} {}\n",
+                m.mem_total_mb
+            ));
+            node_gauges.push_str(&format!(
+                "opsku_node_uptime_seconds{{node=\"{name}\",env=\"{env}\"}} {}\n",
+                m.uptime_sec
+            ));
+        }
+    }
+    for (st, count) in by_status {
+        out.push_str(&format!(
+            "opsku_nodes_total{{status=\"{}\"}} {count}\n",
+            prom_escape(&st)
+        ));
+    }
+    if !node_gauges.is_empty() {
+        out.push_str("# TYPE opsku_node_cpu_percent gauge\n");
+        out.push_str("# TYPE opsku_node_memory_used_mb gauge\n");
+        out.push_str("# TYPE opsku_node_memory_total_mb gauge\n");
+        out.push_str("# TYPE opsku_node_uptime_seconds gauge\n");
+        out.push_str(&node_gauges);
+    }
+
+    let op_rows = sqlx::query("SELECT status, COUNT(*) AS cnt FROM operations GROUP BY status")
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+    out.push_str("# TYPE opsku_operations_total counter\n");
+    for r in op_rows {
+        let st: String = r.get("status");
+        let cnt: i64 = r.get("cnt");
+        out.push_str(&format!(
+            "opsku_operations_total{{status=\"{}\"}} {cnt}\n",
+            prom_escape(&st)
+        ));
+    }
+
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+        out,
+    )
 }
 
 async fn health() -> impl IntoResponse {

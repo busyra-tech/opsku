@@ -1191,6 +1191,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "opsku-mcp"
+version = "0.1.0"
+dependencies = [
+ "opsku-protocol",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "opsku-protocol"
 version = "0.1.0"
 dependencies = [

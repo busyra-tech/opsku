@@ -4,11 +4,11 @@ use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use opsku_protocol::{
     AgentHello, AuthChallenge, AuthProve, BackupEngine, BackupRunParams, Capability,
-    ComposeApplyParams, DiskUsage, DockerActionParams, DockerLogsParams, EnrollRequest,
-    EnrollResponse, Envelope, ErrorCode, FrameKind, FwAllowTempParams, FwRevokeParams,
-    MAX_LOG_TAIL_LINES, MetricsTick, RpcRequest, RpcResponse, SelfUpdateParams, SvcActionParams,
-    is_valid_safe_name, is_valid_sha256_hex, render_nft_whitelist_rules, sha256_hex,
-    sign_challenge,
+    ComposeApplyParams, ComposeLintParams, DiskUsage, DockerActionParams, DockerLogsParams,
+    EnrollRequest, EnrollResponse, Envelope, ErrorCode, FrameKind, FwAllowTempParams,
+    FwRevokeParams, MAX_LOG_TAIL_LINES, MetricsTick, RpcRequest, RpcResponse, SafePullParams,
+    SelfUpdateParams, SvcActionParams, is_valid_image_ref, is_valid_safe_name, is_valid_sha256_hex,
+    lint_compose_yaml, render_nft_whitelist_rules, sha256_hex, sign_challenge,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -344,6 +344,33 @@ async fn handle_compose_apply(
         Ok(path) => path,
         Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
     };
+    let compose_yaml = match std::fs::read_to_string(&compose_path) {
+        Ok(y) => y,
+        Err(e) => {
+            return RpcResponse::failure(
+                ErrorCode::ValidationFailed,
+                format!("cannot read compose_file: {e}"),
+                false,
+            );
+        }
+    };
+    let lint_report = lint_compose_yaml(&compose_yaml);
+    if !lint_report.passed && !p.allow_unsafe_compose {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            format!(
+                "compose security linter blocked deploy ({} error(s)): {}",
+                lint_report.error_count,
+                lint_report
+                    .findings
+                    .iter()
+                    .map(|f| format!("L{}:{}:{}", f.line, f.rule, f.message))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            false,
+        );
+    }
     let rollback_path = match p.rollback_compose_file {
         Some(ref rb) => match safe_resolve_under(Path::new(rb), &cfg.allowed_roots) {
             Ok(path) => Some(path),
@@ -804,6 +831,141 @@ async fn handle_fw_revoke(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
     }
 }
 
+async fn handle_compose_lint(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
+    if let Err((code, e)) = cfg.ensure_capability(Capability::Observe) {
+        return RpcResponse::failure(code, e.to_string(), false);
+    }
+    let Ok(p) = serde_json::from_value::<ComposeLintParams>(req.params) else {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "expected { compose_file }",
+            false,
+        );
+    };
+    let compose_path = match safe_resolve_under(Path::new(&p.compose_file), &cfg.allowed_roots) {
+        Ok(path) => path,
+        Err(msg) => return RpcResponse::failure(ErrorCode::ValidationFailed, msg, false),
+    };
+    let yaml = match std::fs::read_to_string(&compose_path) {
+        Ok(y) => y,
+        Err(e) => return RpcResponse::failure(ErrorCode::ValidationFailed, e.to_string(), false),
+    };
+    let report = lint_compose_yaml(&yaml);
+    RpcResponse::success(serde_json::to_value(report).unwrap_or_default())
+}
+
+async fn handle_safe_pull(cfg: &AgentConfig, req: RpcRequest) -> RpcResponse {
+    if let Err((code, e)) = cfg.ensure_capability(Capability::Deploy) {
+        return RpcResponse::failure(code, e.to_string(), false);
+    }
+    let Ok(p) = serde_json::from_value::<SafePullParams>(req.params) else {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "expected SafePullParams",
+            false,
+        );
+    };
+    if !is_valid_image_ref(&p.image) {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "invalid container image ref",
+            false,
+        );
+    }
+    let severity = p.fail_on_severity.to_ascii_uppercase();
+    if !matches!(severity.as_str(), "CRITICAL" | "HIGH") {
+        return RpcResponse::failure(
+            ErrorCode::ValidationFailed,
+            "fail_on_severity must be CRITICAL or HIGH",
+            false,
+        );
+    }
+    let min_age_hours = p.min_age_hours.min(720);
+    if req.dry_run {
+        return RpcResponse::success(json!({
+            "dry_run": true,
+            "image": p.image,
+            "min_age_hours": min_age_hours,
+            "require_trivy_scan": p.require_trivy_scan,
+            "fail_on_severity": severity,
+        }));
+    }
+    if !Path::new("/var/run/docker.sock").exists() {
+        return RpcResponse::failure(
+            ErrorCode::ModuleUnavailable,
+            "docker socket not detected on this host",
+            false,
+        );
+    }
+
+    if let Err(e) = run_cmd("docker", &["pull", &p.image]).await {
+        return e;
+    }
+
+    let created_raw = match run_cmd(
+        "docker",
+        &["image", "inspect", "--format", "{{.Created}}", &p.image],
+    )
+    .await
+    {
+        Ok(s) => s.trim().to_string(),
+        Err(e) => return e,
+    };
+    if let Ok(created_dt) = chrono::DateTime::parse_from_rfc3339(&created_raw) {
+        let age_hours = (Utc::now() - created_dt.with_timezone(&Utc)).num_hours();
+        if age_hours < min_age_hours as i64 {
+            return RpcResponse::failure(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "image cooldown not met: image is {age_hours}h old, minimum required is {min_age_hours}h"
+                ),
+                false,
+            );
+        }
+    }
+
+    let mut scanned_by = None;
+    if p.require_trivy_scan {
+        if Path::new("/usr/bin/trivy").exists() || Path::new("/usr/local/bin/trivy").exists() {
+            if let Err(e) = run_cmd(
+                "trivy",
+                &[
+                    "image",
+                    "--exit-code",
+                    "1",
+                    "--severity",
+                    &severity,
+                    "--quiet",
+                    &p.image,
+                ],
+            )
+            .await
+            {
+                return RpcResponse::failure(
+                    ErrorCode::ValidationFailed,
+                    format!("trivy vulnerability gate blocked image: {:?}", e.error),
+                    false,
+                );
+            }
+            scanned_by = Some("trivy");
+        } else {
+            return RpcResponse::failure(
+                ErrorCode::ModuleUnavailable,
+                "require_trivy_scan=true but trivy binary is not installed (fail-closed)",
+                false,
+            );
+        }
+    }
+
+    RpcResponse::success(json!({
+        "image": p.image,
+        "created_at": created_raw,
+        "min_age_hours": min_age_hours,
+        "scanned_by": scanned_by,
+        "safe": true,
+    }))
+}
+
 pub async fn dispatch_rpc(
     cfg: &AgentConfig,
     rt: &AgentRuntime,
@@ -1003,6 +1165,8 @@ pub async fn dispatch_rpc(
             }
         }
         "docker.compose_apply" => handle_compose_apply(cfg, rt, req).await,
+        "docker.compose_lint" => handle_compose_lint(cfg, req).await,
+        "docker.safe_pull" => handle_safe_pull(cfg, req).await,
         "backup.run" => handle_backup_run(cfg, req).await,
         "agent.self_update" => handle_self_update(cfg, req).await,
         "fw.allow_temp" => handle_fw_allow_temp(cfg, req).await,
@@ -1317,6 +1481,96 @@ node_id = '{}'
         .await;
         assert_eq!(bad_sha.error.unwrap().code, ErrorCode::ValidationFailed);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn compose_apply_blocked_by_security_linter_before_docker() {
+        let base = std::env::temp_dir().join(format!("opsku-lint-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let compose = base.join("compose.yml");
+        std::fs::write(
+            &compose,
+            "services:\n  mysql:\n    image: mysql:8.4\n    ports:\n      - \"3306:3306\"\n",
+        )
+        .unwrap();
+
+        let cfg = test_cfg(
+            vec![Capability::Observe, Capability::Deploy],
+            base.clone(),
+            base.join("backups"),
+        );
+        let rt = AgentRuntime::default();
+        let res = dispatch_rpc(
+            &cfg,
+            &rt,
+            "docker.compose_apply",
+            RpcRequest {
+                idempotency_key: "lint-block-1".into(),
+                actor: "admin".into(),
+                timeout_ms: 5000,
+                dry_run: true,
+                approval_id: None,
+                params: json!({
+                    "project": "db",
+                    "compose_file": compose.to_string_lossy()
+                }),
+            },
+        )
+        .await;
+        assert!(!res.ok);
+        let err = res.error.unwrap();
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+        assert!(err.message.contains("PUBLIC_DB_PORT"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn safe_pull_dry_run_validates_image_and_severity() {
+        let base = std::env::temp_dir().join(format!("opsku-pull-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = test_cfg(vec![Capability::Deploy], base.clone(), base.join("backups"));
+        let rt = AgentRuntime::default();
+
+        let ok = dispatch_rpc(
+            &cfg,
+            &rt,
+            "docker.safe_pull",
+            RpcRequest {
+                idempotency_key: "sp-1".into(),
+                actor: "admin".into(),
+                timeout_ms: 5000,
+                dry_run: true,
+                approval_id: None,
+                params: json!({
+                    "image": "ghcr.io/busyra-tech/vpsku:v3.0.0",
+                    "min_age_hours": 48,
+                    "require_trivy_scan": true,
+                    "fail_on_severity": "CRITICAL"
+                }),
+            },
+        )
+        .await;
+        assert!(ok.ok);
+
+        let bad = dispatch_rpc(
+            &cfg,
+            &rt,
+            "docker.safe_pull",
+            RpcRequest {
+                idempotency_key: "sp-2".into(),
+                actor: "admin".into(),
+                timeout_ms: 5000,
+                dry_run: true,
+                approval_id: None,
+                params: json!({
+                    "image": "nginx;rm -rf /",
+                    "min_age_hours": 24
+                }),
+            },
+        )
+        .await;
+        assert_eq!(bad.error.unwrap().code, ErrorCode::ValidationFailed);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

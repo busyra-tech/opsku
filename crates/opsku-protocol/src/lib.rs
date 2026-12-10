@@ -235,6 +235,205 @@ pub struct ComposeApplyParams {
     pub healthcheck_timeout_secs: u64,
     #[serde(default)]
     pub rollback_compose_file: Option<String>,
+    #[serde(default)]
+    pub allow_unsafe_compose: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposeLintParams {
+    pub compose_file: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LintSeverity {
+    Error,
+    Warn,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposeLintFinding {
+    pub line: usize,
+    pub severity: LintSeverity,
+    pub rule: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComposeLintReport {
+    pub passed: bool,
+    pub error_count: usize,
+    pub warn_count: usize,
+    pub findings: Vec<ComposeLintFinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafePullParams {
+    pub image: String,
+    #[serde(default = "default_cooldown_hours")]
+    pub min_age_hours: u64,
+    #[serde(default = "default_true")]
+    pub require_trivy_scan: bool,
+    #[serde(default = "default_fail_severity")]
+    pub fail_on_severity: String,
+}
+
+fn default_cooldown_hours() -> u64 {
+    24
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_fail_severity() -> String {
+    "CRITICAL".to_string()
+}
+
+pub fn is_valid_image_ref(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && !s.starts_with('-')
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b':' | b'.' | b'-' | b'_' | b'@')
+        })
+}
+
+/// Deterministic security linter for Docker Compose YAML.
+/// Flags public DB port exposure, privileged containers, default secrets, RW docker.sock, and :latest tags.
+pub fn lint_compose_yaml(yaml: &str) -> ComposeLintReport {
+    const SENSITIVE_PORTS: &[&str] = &["3306", "5432", "6379", "27017", "9200", "9999"];
+    const WEAK_SECRETS: &[&str] = &["changeme", "password", "123456", "root", "secret", "admin"];
+
+    let mut findings = Vec::new();
+    let mut in_ports = false;
+    let mut in_env = false;
+
+    for (idx, raw_line) in yaml.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+
+        if lower == "ports:" {
+            in_ports = true;
+            in_env = false;
+            continue;
+        } else if lower == "environment:" {
+            in_env = true;
+            in_ports = false;
+            continue;
+        } else if !trimmed.starts_with('-') && trimmed.ends_with(':') {
+            in_ports = false;
+            in_env = false;
+        }
+
+        if lower.starts_with("privileged:") && lower.contains("true") {
+            findings.push(ComposeLintFinding {
+                line: line_no,
+                severity: LintSeverity::Error,
+                rule: "PRIVILEGED_CONTAINER".into(),
+                message: "privileged: true grants full host root capabilities".into(),
+            });
+        }
+
+        if lower.contains("/var/run/docker.sock") && !lower.contains(":ro") {
+            findings.push(ComposeLintFinding {
+                line: line_no,
+                severity: LintSeverity::Warn,
+                rule: "DOCKER_SOCK_RW".into(),
+                message: "docker.sock mounted read-write; prefer :ro or dedicated socket proxy"
+                    .into(),
+            });
+        }
+
+        if lower.starts_with("image:") {
+            let val = trimmed
+                .split_once(':')
+                .map(|(_, v)| v.trim().trim_matches('"').trim_matches('\''))
+                .unwrap_or("");
+            if val.ends_with(":latest") {
+                findings.push(ComposeLintFinding {
+                    line: line_no,
+                    severity: LintSeverity::Warn,
+                    rule: "MUTABLE_LATEST_TAG".into(),
+                    message: format!(
+                        "image '{val}' uses mutable :latest tag; pin a version or digest"
+                    ),
+                });
+            }
+        }
+
+        if in_ports && trimmed.starts_with('-') {
+            let spec = trimmed
+                .trim_start_matches('-')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .split('/')
+                .next()
+                .unwrap_or("");
+            let parts: Vec<&str> = spec.split(':').collect();
+            let (bind_ip, host_or_container_ports): (Option<&str>, Vec<&str>) =
+                match parts.as_slice() {
+                    [p1, p2] => (None, vec![p1, p2]),
+                    [ip, p1, p2] => (Some(*ip), vec![p1, p2]),
+                    _ => (None, vec![]),
+                };
+            let is_public_bind = matches!(bind_ip, None | Some("0.0.0.0") | Some("::") | Some(""));
+            if is_public_bind
+                && host_or_container_ports
+                    .iter()
+                    .any(|p| SENSITIVE_PORTS.contains(p))
+            {
+                findings.push(ComposeLintFinding {
+                    line: line_no,
+                    severity: LintSeverity::Error,
+                    rule: "PUBLIC_DB_PORT".into(),
+                    message: format!(
+                        "sensitive database/cache port '{spec}' exposed on 0.0.0.0; bind to 127.0.0.1 or private VPC IP"
+                    ),
+                });
+            }
+        }
+
+        if in_env
+            && (lower.contains("password") || lower.contains("secret") || lower.contains("token"))
+            && let Some((_, val_raw)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':'))
+        {
+            let val = val_raw
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            if !val.starts_with("${") && WEAK_SECRETS.contains(&val.as_str()) {
+                findings.push(ComposeLintFinding {
+                    line: line_no,
+                    severity: LintSeverity::Error,
+                    rule: "DEFAULT_SECRET".into(),
+                    message: "weak or default credential literal detected in environment".into(),
+                });
+            }
+        }
+    }
+
+    let error_count = findings
+        .iter()
+        .filter(|f| f.severity == LintSeverity::Error)
+        .count();
+    let warn_count = findings
+        .iter()
+        .filter(|f| f.severity == LintSeverity::Warn)
+        .count();
+
+    ComposeLintReport {
+        passed: error_count == 0,
+        error_count,
+        warn_count,
+        findings,
+    }
 }
 
 fn default_hc_timeout() -> u64 {
@@ -504,5 +703,39 @@ mod tests {
             ..p
         };
         assert!(render_nft_whitelist_rules(&bad).is_err());
+    }
+
+    #[test]
+    fn compose_linter_blocks_public_db_privileged_and_default_secrets() {
+        let bad_yaml = r#"
+services:
+  db:
+    image: postgres:latest
+    privileged: true
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_PASSWORD=changeme
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+"#;
+        let report = lint_compose_yaml(bad_yaml);
+        assert!(!report.passed);
+        assert_eq!(report.error_count, 3);
+        assert_eq!(report.warn_count, 2);
+
+        let safe_yaml = r#"
+services:
+  db:
+    image: postgres:17.2-alpine
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      - POSTGRES_PASSWORD=${DB_PASS}
+"#;
+        let ok = lint_compose_yaml(safe_yaml);
+        assert!(ok.passed);
+        assert_eq!(ok.error_count, 0);
+        assert_eq!(ok.warn_count, 0);
     }
 }

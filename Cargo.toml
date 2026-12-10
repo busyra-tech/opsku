@@ -4,6 +4,7 @@ members = [
     "crates/opsku-protocol",
     "crates/opsku-agent",
     "crates/opsku-core",
+    "crates/opsku-mcp",
 ]
 
 [workspace.package]

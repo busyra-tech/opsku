@@ -77,9 +77,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/opsku-core
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
+            type=ref,event=tag
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
@@ -105,9 +104,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository_owner }}/opsku-docs
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
+            type=ref,event=tag
       - uses: docker/setup-buildx-action@v3
       - uses: docker/build-push-action@v6
         with:
@@ -117,3 +115,22 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  cleanup:
+    name: Retain Latest 10 GHCR Versions
+    runs-on: ubuntu-latest
+    needs: [publish, docs]
+    if: always() && needs.publish.result == 'success' && needs.docs.result == 'success'
+    permissions:
+      packages: write
+    strategy:
+      matrix:
+        package: [opsku-core, opsku-docs]
+    steps:
+      - uses: dataaxiom/ghcr-cleanup-action@v1
+        continue-on-error: true
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          package: ${{ matrix.package }}
+          keep-n-tagged: 10
+          delete-untagged: true

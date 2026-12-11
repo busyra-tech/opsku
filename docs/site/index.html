@@ -111,7 +111,7 @@
       </a>
       <div class="nav-links">
         <a href="#features">Features</a>
-        <a href="#compare">vs Komodo</a>
+        <a href="#compare">Capabilities</a>
         <a href="#docs">Docs</a>
         <a href="#security">Security</a>
       </div>
@@ -124,20 +124,20 @@
 
   <header class="hero">
     <div class="container">
-      <span class="pill">v0.1.3 · Rust Edition 2024 · Apache-2.0</span>
+      <span class="pill">v0.1.4 · Rust Edition 2024 · Apache-2.0</span>
       <h1>Security-first, hybrid Rust control plane for every Linux server.</h1>
       <p class="lead">
-        Manage Docker stacks, systemd services, nftables rules, verified backups, and Web PTY terminals from a single 4.6 MB binary with native SQLite. Zero MongoDB. Zero inbound ports on managed VPS nodes.
+        An early-stage Rust control plane for Docker stacks, systemd services, firewall rules, backups, and terminal sessions. SQLite runs inside Core. Managed nodes connect outbound without opening inbound ports.
       </p>
       <div class="hero-actions">
-        <a class="btn primary" href="#docs">Quickstart in 60s</a>
-        <a class="btn" href="https://github.com/busyra-tech/opsku/releases/tag/v0.1.3" target="_blank" rel="noopener">Download Releases (x86_64 / ARM64)</a>
-        <a class="btn" href="https://busyratech.web.id/opsku">Live Busyra Panel</a>
+        <a class="btn primary" href="#docs">Install Core &amp; Agent</a>
+        <a class="btn" href="https://github.com/busyra-tech/opsku/releases/tag/v0.1.4" target="_blank" rel="noopener">Download Releases (x86_64 / ARM64)</a>
+        <a class="btn" href="https://busyratech.web.id/opsku">Busyra Admin Panel</a>
       </div>
 
       <div class="metrics-strip">
-        <div class="stat"><strong>~2.3 MiB RAM</strong><span>Measured live opsku-core footprint</span></div>
-        <div class="stat"><strong>4.6 MB / 5.8 MB</strong><span>Single static core &amp; agent binaries</span></div>
+        <div class="stat"><strong>SQLite</strong><span>No separate database service for Core</span></div>
+        <div class="stat"><strong>x86_64 / ARM64</strong><span>Linux release binaries and container images</span></div>
         <div class="stat"><strong>NAT / CGNAT Ready</strong><span>Outbound Ed25519 WS, zero open ports</span></div>
         <div class="stat"><strong>6 MCP Tools</strong><span>Native opsku-mcp for AI coding agents</span></div>
       </div>
@@ -173,9 +173,9 @@
         <div class="card">
           <div class="card-head">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <span>Verified Backup &amp; S3/R2 Restore</span>
+            <span>Verified Backup &amp; S3/R2 Upload</span>
           </div>
-          <p>Schedules, pure-Rust AWS SigV4 upload (no SDK bloat), mandatory <code>gzip -t</code> + SHA-256 verification, and automatic pre-restore snapshots.</p>
+          <p>Backup schedules and SigV4 uploads to S3-compatible storage. Local archive restore checks gzip and SHA-256 first. Directory restores support a pre-restore snapshot; SQL restores still need separate recovery planning.</p>
         </div>
         <div class="card">
           <div class="card-head">
@@ -189,7 +189,7 @@
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
             <span>Safe Pull + Official MCP</span>
           </div>
-          <p>Enforces image age cooldown (24h default) + fail-closed Trivy CVE scan before pulling, plus <code>opsku-mcp</code> so AI agents inspect fleets safely.</p>
+          <p>Image updates have an age cooldown and scanner gate. The stdio <code>opsku-mcp</code> server exposes scoped fleet operations. Use dry-run before mutations.</p>
         </div>
       </div>
     </div>
@@ -197,21 +197,21 @@
 
   <section id="compare">
     <div class="container">
-      <h2>OpsKu vs Komodo v2</h2>
-      <p class="sub">Focused on lightweight single-binary operations and production safety rather than PaaS bloat.</p>
+      <h2>What ships in OpsKu</h2>
+      <p class="sub">Implementation details are public in the <a href="https://github.com/busyra-tech/opsku">source repository</a>. This is an early release, not a feature-parity claim against mature fleet tools.</p>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Capability</th><th>OpsKu v0.1.3</th><th>Komodo v2</th></tr>
+            <tr><th>Area</th><th>Implementation</th><th>Operating limit</th></tr>
           </thead>
           <tbody>
-            <tr><td>Core Database</td><td class="yes">Native SQLite (single container)</td><td class="no">Requires MongoDB / FerretDB</td></tr>
-            <tr><td>Non-Docker Hosts (systemd / nftables)</td><td class="yes">First-class hybrid modules</td><td class="no">Docker-centric</td></tr>
-            <tr><td>Per-Node Deploy Concurrency Lock</td><td class="yes">Semaphore(1) + CONCURRENCY_BUSY</td><td class="no">Open feature gap</td></tr>
-            <tr><td>Pre-Deploy Compose Security Linter</td><td class="yes">Blocks public DB &amp; privileged</td><td class="no">Not built-in</td></tr>
-            <tr><td>Verified Backup + Pre-Restore Snapshot</td><td class="yes">gzip -t + SHA-256 + S3/R2 SigV4</td><td class="no">External scripts</td></tr>
-            <tr><td>Agent Self-Update</td><td class="yes">HTTPS + exact SHA-256 verified</td><td class="no">Manual / external</td></tr>
-            <tr><td>AI Coding Agent MCP Server</td><td class="yes">Official opsku-mcp (7 tools)</td><td class="no">Community / none</td></tr>
+            <tr><td>Core database</td><td>SQLite inside Core</td><td>Single-instance deployment</td></tr>
+            <tr><td>Host operations</td><td>Docker, systemd, nftables detection</td><td>Requires host tools and local permissions</td></tr>
+            <tr><td>Compose deployment</td><td>Linting and a deploy semaphore</td><td>Review findings; not a complete security audit</td></tr>
+            <tr><td>Backup verification</td><td>gzip and SHA-256 checks</td><td>Test application-level recovery separately</td></tr>
+            <tr><td>Remote storage</td><td>S3-compatible SigV4 upload</td><td>Restore currently uses a local archive</td></tr>
+            <tr><td>Agent updates</td><td>HTTPS and expected SHA-256</td><td>Trust the source of the checksum</td></tr>
+            <tr><td>MCP server</td><td>6 stdio tools</td><td>Admin token required; mutations default to dry-run</td></tr>
           </tbody>
         </table>
       </div>
@@ -239,7 +239,7 @@
   -v opsku_data:/data \
   -e OPSKU_SIGNING_KEY="$(openssl rand -hex 32)" \
   -e OPSKU_ADMIN_TOKEN="$(openssl rand -hex 24)" \
-  ghcr.io/busyra-tech/opsku-core:0.1.3</pre>
+  ghcr.io/busyra-tech/opsku-core:0.1.4</pre>
         </div>
       </div>
 
@@ -247,8 +247,8 @@
         <p class="sub" style="margin-bottom:8px">Installs <code>opsku-agent</code> as a systemd service (auto-detects <code>x86_64</code> / <code>aarch64</code> and verifies <code>SHA256SUMS.txt</code>). Default capability is <code>observe</code> only.</p>
         <div class="code-wrap">
           <button class="copy-btn" onclick="copyCode(this)">Copy</button>
-          <pre>curl -fsSL https://github.com/busyra-tech/opsku/releases/download/v0.1.3/install-agent.sh -o install-agent.sh
-sudo bash install-agent.sh --release v0.1.3 https://busyratech.web.id/opsku &lt;ENROLLMENT_TOKEN&gt;</pre>
+          <pre>curl -fsSL https://github.com/busyra-tech/opsku/releases/download/v0.1.4/install-agent.sh -o install-agent.sh
+sudo bash install-agent.sh --release v0.1.4 https://busyratech.web.id/opsku &lt;ENROLLMENT_TOKEN&gt;</pre>
         </div>
         <p class="sub" style="margin:10px 0 6px">To opt into ops, compose deploys, or Web PTY on that VPS, edit <code>/etc/opsku-agent/agent.toml</code> locally and restart <code>opsku-agent.service</code>:</p>
         <div class="code-wrap">
@@ -273,7 +273,7 @@ sudo bash install-agent.sh --release v0.1.3 https://busyratech.web.id/opsku &lt;
   }
 }</pre>
         </div>
-        <p class="sub" style="margin:8px 0 0">Tools: <code>opsku_list_nodes</code>, <code>opsku_node_snapshot</code>, <code>opsku_docker_ps</code>, <code>opsku_docker_logs</code>, <code>opsku_compose_lint</code>, <code>opsku_backup_run</code> (dry-run default), <code>opsku_fw_allow_temp</code> (dry-run default).</p>
+        <p class="sub" style="margin:8px 0 0">Tools: <code>opsku_list_nodes</code>, <code>opsku_node_snapshot</code>, <code>opsku_docker_logs</code>, <code>opsku_compose_lint</code>, <code>opsku_backup_run</code> (dry-run default), <code>opsku_fw_allow_temp</code> (dry-run default).</p>
       </div>
 
       <div id="t-api" class="doc-pane">
@@ -295,7 +295,7 @@ GET/POST /api/v1/backups/schedules   # automated backup schedules (gzip -t + SHA
   <section id="security">
     <div class="container">
       <h2>Security Architecture</h2>
-      <p class="sub">Every trust boundary fails closed by construction.</p>
+      <p class="sub">Early-stage software, not an independently audited security product. Keep the panel private, start with observe-only agents, and test recovery on disposable data before using privileged operations.</p>
       <div class="grid-3">
         <div class="card">
           <div class="card-head"><span>1. Ed25519 Identity</span></div>
@@ -303,7 +303,7 @@ GET/POST /api/v1/backups/schedules   # automated backup schedules (gzip -t + SHA
         </div>
         <div class="card">
           <div class="card-head"><span>2. Local Capability Ceiling</span></div>
-          <p>Core can never escalate agent privileges. Even with admin access, <code>shell</code> and <code>deploy</code> fail closed unless enabled inside the VPS's own <code>agent.toml</code>.</p>
+          <p>Capabilities are configured locally in <code>agent.toml</code>. The agent rejects shell and deploy requests unless the corresponding capability is enabled. Run with only the privileges your operations require.</p>
         </div>
         <div class="card">
           <div class="card-head"><span>3. Prod Approval Guard</span></div>

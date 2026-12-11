@@ -79,7 +79,7 @@ async fn full_enroll_ws_rpc_capability_prod_guard_and_backup_e2e() {
         let status: String = row.get("status");
         let ver: Option<String> = row.get("agent_version");
         let metrics: Option<String> = row.get("last_metrics_json");
-        if status == "online" && ver.as_deref() == Some("0.1.3") && metrics.is_some() {
+        if status == "online" && ver.as_deref() == Some("0.1.4") && metrics.is_some() {
             online = true;
             break;
         }

@@ -2,7 +2,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use opsku_agent::{enroll_with_core, load_or_create_identity, run_session_once};
-use opsku_core::{AppState, build_router, init_db};
+use opsku_core::{AppState, build_router, build_router_with_base, init_db};
 use opsku_protocol::{Capability, ErrorCode, RpcResponse};
 use serde_json::json;
 use sqlx::Row;
@@ -79,7 +79,7 @@ async fn full_enroll_ws_rpc_capability_prod_guard_and_backup_e2e() {
         let status: String = row.get("status");
         let ver: Option<String> = row.get("agent_version");
         let metrics: Option<String> = row.get("last_metrics_json");
-        if status == "online" && ver.as_deref() == Some("0.1.2") && metrics.is_some() {
+        if status == "online" && ver.as_deref() == Some("0.1.3") && metrics.is_some() {
             online = true;
             break;
         }
@@ -479,4 +479,40 @@ async fn compose_lint_endpoint_and_logs_ws_auth_guard() {
         .await
         .unwrap();
     assert_eq!(unauth_logs.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn base_path_serves_ui_health_and_auth_under_prefix() {
+    let db = init_db("sqlite::memory:").await.expect("init db");
+    let app = build_router_with_base(AppState::new(db, ADMIN_TOKEN.into()), "/opsku");
+
+    for path in [
+        "/opsku",
+        "/opsku/",
+        "/opsku/api/v1/health",
+        "/api/v1/health",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "path {path} should return 200"
+        );
+    }
+
+    let nodes_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/opsku/api/v1/nodes")
+                .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nodes_res.status(), StatusCode::OK);
 }

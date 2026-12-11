@@ -22,6 +22,8 @@ pub enum ConfigError {
     InvalidBindAddr(String),
     #[error("refusing non-loopback bind {0} without OPSKU_ALLOW_PUBLIC_BIND=true")]
     PublicBindNotAllowed(SocketAddr),
+    #[error("invalid OPSKU_BASE_PATH: {0}")]
+    InvalidBasePath(String),
 }
 
 #[derive(Debug, Clone)]
@@ -30,6 +32,7 @@ pub struct CoreConfig {
     pub database_url: String,
     pub signing_key: String,
     pub admin_token: String,
+    pub base_path: String,
 }
 
 fn validate_secret(raw: Option<String>, min_len: usize) -> Option<String> {
@@ -74,11 +77,25 @@ impl CoreConfig {
         let database_url =
             lookup("DATABASE_URL").unwrap_or_else(|| "sqlite://opsku.db?mode=rwc".to_string());
 
+        let base_raw = lookup("OPSKU_BASE_PATH").unwrap_or_default();
+        let trimmed = base_raw.trim().trim_matches('/');
+        let base_path = if trimmed.is_empty() {
+            String::new()
+        } else if trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_'))
+        {
+            format!("/{trimmed}")
+        } else {
+            return Err(ConfigError::InvalidBasePath(base_raw));
+        };
+
         Ok(Self {
             bind_addr,
             database_url,
             signing_key,
             admin_token,
+            base_path,
         })
     }
 }
@@ -142,5 +159,14 @@ mod tests {
         ])
         .expect("explicit public opt-in");
         assert_eq!(ok.bind_addr.to_string(), "0.0.0.0:8090");
+        assert_eq!(ok.base_path, "");
+
+        let bp = load(&[
+            ("OPSKU_SIGNING_KEY", STRONG_KEY),
+            ("OPSKU_ADMIN_TOKEN", STRONG_TOKEN),
+            ("OPSKU_BASE_PATH", "/opsku/"),
+        ])
+        .expect("normalized base path");
+        assert_eq!(bp.base_path, "/opsku");
     }
 }

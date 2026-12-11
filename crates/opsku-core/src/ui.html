@@ -105,6 +105,7 @@
   </main>
   <script>
     const $ = id => document.getElementById(id);
+    const BASE = (() => { const p = location.pathname.replace(/\/+$/, ''); return p && p !== '/' ? p : ''; })();
     const getTok = () => sessionStorage.getItem('opsku_tok') || '';
     $('tok').value = getTok();
     let termWs = null;
@@ -113,14 +114,14 @@
 
     function saveToken(){ sessionStorage.setItem('opsku_tok', $('tok').value.trim()); refreshAll(); }
     async function api(path, opts={}){
-      const r = await fetch(path, { ...opts, headers: { 'authorization': 'Bearer ' + getTok(), 'content-type': 'application/json', ...(opts.headers||{}) } });
+      const r = await fetch(BASE + path, { ...opts, headers: { 'authorization': 'Bearer ' + getTok(), 'content-type': 'application/json', ...(opts.headers||{}) } });
       return { status: r.status, body: await r.json().catch(()=>({})) };
     }
     async function createNode(){
       const res = await api('/api/v1/nodes', { method:'POST', body: JSON.stringify({ name: $('nodeName').value, env: $('nodeEnv').value }) });
       $('enrollOut').style.display = 'block';
       $('enrollOut').textContent = res.status === 201
-        ? `node_id: ${res.body.node_id}\nenroll: opsku-agent enroll ${location.origin} ${res.body.enrollment_token}`
+        ? `node_id: ${res.body.node_id}\nenroll: opsku-agent enroll ${location.origin}${BASE} ${res.body.enrollment_token}`
         : JSON.stringify(res.body, null, 2);
       refreshAll();
     }
@@ -135,7 +136,7 @@
       $('termTitle').textContent = `Web PTY Terminal · ${name}`;
       $('termLog').textContent = 'Connecting...\n';
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      termWs = new WebSocket(`${proto}//${location.host}/api/v1/nodes/${id}/terminal?token=${encodeURIComponent(getTok())}`);
+      termWs = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/nodes/${id}/terminal?token=${encodeURIComponent(getTok())}`);
       termWs.onmessage = ev => {
         try {
           const env = JSON.parse(ev.data);
@@ -172,7 +173,7 @@
       if (!target) return;
       $('logsBox').textContent = `Streaming ${src}:${target}...\n`;
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      logsWs = new WebSocket(`${proto}//${location.host}/api/v1/nodes/${logsNodeId}/logs/ws?source=${encodeURIComponent(src)}&target=${encodeURIComponent(target)}&token=${encodeURIComponent(getTok())}`);
+      logsWs = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/nodes/${logsNodeId}/logs/ws?source=${encodeURIComponent(src)}&target=${encodeURIComponent(target)}&token=${encodeURIComponent(getTok())}`);
       logsWs.onmessage = ev => {
         try {
           const env = JSON.parse(ev.data);

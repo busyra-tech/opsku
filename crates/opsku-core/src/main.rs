@@ -1,4 +1,6 @@
-use opsku_core::{AppState, build_router, config::CoreConfig, init_db, spawn_backup_scheduler};
+use opsku_core::{
+    AppState, build_router_with_base, config::CoreConfig, init_db, spawn_backup_scheduler,
+};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -21,12 +23,12 @@ async fn main() {
 
     let state = AppState::new(db, cfg.admin_token);
     spawn_backup_scheduler(state.clone());
-    let app = build_router(state);
+    let app = build_router_with_base(state, &cfg.base_path);
     let listener = tokio::net::TcpListener::bind(cfg.bind_addr)
         .await
         .expect("failed to bind listener");
 
-    tracing::info!(addr = %cfg.bind_addr, "opsku-core listening");
+    tracing::info!(addr = %cfg.bind_addr, base_path = %cfg.base_path, "opsku-core listening");
     axum::serve(listener, app)
         .await
         .expect("opsku-core server exited with error");

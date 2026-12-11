@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>OpsKu — Security-First Hybrid Rust Server Control Plane</title>
+  <meta name="description" content="Single-binary Rust control plane and outbound Ed25519 agent for Docker and non-Docker Linux servers. Zero MongoDB, zero inbound ports, built-in compose security linter and MCP server." />
+  <style>
+    :root {
+      --bg: #070b10;
+      --bg-2: #0c121b;
+      --panel: #101824;
+      --border: #1e2c3f;
+      --text: #e7eef6;
+      --muted: #8b9db5;
+      --accent: #38bdf8;
+      --accent-2: #22c55e;
+      --warn: #f59e0b;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body { margin: 0; font-family: var(--sans); background: var(--bg); color: var(--text); line-height: 1.6; }
+    a { color: inherit; text-decoration: none; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+
+    /* Nav */
+    nav {
+      position: sticky; top: 0; z-index: 40;
+      background: rgba(7, 11, 16, 0.85); backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 60px; gap: 16px; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: .2px; }
+    .nav-links { display: flex; align-items: center; gap: 20px; color: var(--muted); font-size: 14px; }
+    .nav-links a:hover { color: var(--text); }
+    .nav-cta { display: flex; align-items: center; gap: 10px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 8px;
+      font-size: 13px; font-weight: 600; border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer;
+    }
+    .btn.primary { background: var(--accent); color: #03121e; border-color: var(--accent); }
+    .btn:hover { opacity: .92; }
+
+    /* Hero */
+    .hero { padding: 64px 0 44px; border-bottom: 1px solid var(--border); background: radial-gradient(900px 360px at 50% -10%, rgba(56,189,248,0.12), transparent); }
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--bg-2); color: var(--accent); font-size: 12px; font-weight: 600;
+    }
+    h1 { font-size: clamp(30px, 5vw, 48px); line-height: 1.15; margin: 16px 0 14px; letter-spacing: -.6px; max-width: 820px; }
+    .lead { font-size: 17px; color: var(--muted); max-width: 700px; margin: 0 0 24px; }
+    .hero-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 28px; }
+    .metrics-strip {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-top: 24px;
+    }
+    .stat { background: var(--bg-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .stat strong { display: block; font-size: 20px; color: var(--text); }
+    .stat span { font-size: 12px; color: var(--muted); }
+
+    /* Sections */
+    section { padding: 52px 0; border-bottom: 1px solid var(--border); }
+    h2 { font-size: 26px; margin: 0 0 8px; letter-spacing: -.3px; }
+    .sub { color: var(--muted); margin: 0 0 26px; max-width: 680px; }
+
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+    .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-weight: 700; }
+    .card p { margin: 0; color: var(--muted); font-size: 14px; }
+
+    /* Table */
+    .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { background: var(--bg-2); color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
+    tr:last-child td { border-bottom: none; }
+    .yes { color: var(--accent-2); font-weight: 600; }
+    .no { color: var(--muted); }
+
+    /* Docs tabs & code */
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .tab { padding: 7px 13px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-2); color: var(--muted); font-size: 13px; font-weight: 600; cursor: pointer; }
+    .tab.active { background: var(--accent); color: #03121e; border-color: var(--accent); }
+    .doc-pane { display: none; }
+    .doc-pane.active { display: block; }
+    .code-wrap { position: relative; margin: 12px 0; }
+    pre {
+      margin: 0; background: #04070b; border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px; font-family: var(--mono); font-size: 13px; overflow-x: auto; color: #dbeafe;
+    }
+    .copy-btn {
+      position: absolute; top: 8px; right: 8px; background: #162131; color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px; padding: 4px 9px; font-size: 11px; cursor: pointer;
+    }
+    code { font-family: var(--mono); font-size: 12.5px; color: #7dd3fc; }
+
+    footer { padding: 28px 0; color: var(--muted); font-size: 13px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    @media (max-width: 720px) { .nav-links { display: none; } }
+  </style>
+</head>
+<body>
+  <nav>
+    <div class="container nav-inner">
+      <a href="#" class="brand">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2">
+          <rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/>
+          <circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/>
+        </svg>
+        <span>OpsKu</span>
+      </a>
+      <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#compare">vs Komodo</a>
+        <a href="#docs">Docs</a>
+        <a href="#security">Security</a>
+      </div>
+      <div class="nav-cta">
+        <a class="btn" href="https://github.com/busyra-tech/opsku" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn primary" href="https://busyratech.web.id/opsku">Open Panel</a>
+      </div>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <div class="container">
+      <span class="pill">v0.1.3 · Rust Edition 2024 · Apache-2.0</span>
+      <h1>Security-first, hybrid Rust control plane for every Linux server.</h1>
+      <p class="lead">
+        Manage Docker stacks, systemd services, nftables rules, verified backups, and Web PTY terminals from a single 4.6 MB binary with native SQLite. Zero MongoDB. Zero inbound ports on managed VPS nodes.
+      </p>
+      <div class="hero-actions">
+        <a class="btn primary" href="#docs">Quickstart in 60s</a>
+        <a class="btn" href="https://github.com/busyra-tech/opsku/releases/tag/v0.1.3" target="_blank" rel="noopener">Download Releases (x86_64 / ARM64)</a>
+        <a class="btn" href="https://busyratech.web.id/opsku">Live Busyra Panel</a>
+      </div>
+
+      <div class="metrics-strip">
+        <div class="stat"><strong>~2.3 MiB RAM</strong><span>Measured live opsku-core footprint</span></div>
+        <div class="stat"><strong>4.6 MB / 5.8 MB</strong><span>Single static core &amp; agent binaries</span></div>
+        <div class="stat"><strong>NAT / CGNAT Ready</strong><span>Outbound Ed25519 WS, zero open ports</span></div>
+        <div class="stat"><strong>6 MCP Tools</strong><span>Native opsku-mcp for AI coding agents</span></div>
+      </div>
+    </div>
+  </header>
+
+  <section id="features">
+    <div class="container">
+      <h2>Built to close real-world VPS &amp; fleet gaps</h2>
+      <p class="sub">Designed for teams running mixed Docker and bare-metal systemd workloads behind NAT, VPCs, or Cloudflare Tunnel.</p>
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-head">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>Fail-Closed By Default</span>
+          </div>
+          <p>Refuses to boot with missing or placeholder secrets. Binds <code>127.0.0.1</code> unless opted in. Agent enrolls in <code>observe</code> mode; <code>shell</code> stays OFF.</p>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            <span>Compose Security Linter</span>
+          </div>
+          <p>Pre-flight gate before <code>docker.compose_apply</code>: blocks <code>0.0.0.0</code> DB ports (3306, 5432, 6379), <code>privileged: true</code>, and default passwords.</p>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            <span>Hybrid systemd + Docker</span>
+          </div>
+          <p>Auto-detects <code>systemd</code>, Docker, <code>nftables</code>, and <code>cloudflared</code>. Works identically on non-Docker PHP/Rust/Node hosts and container fleets.</p>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            <span>Verified Backup &amp; S3/R2 Restore</span>
+          </div>
+          <p>Schedules, pure-Rust AWS SigV4 upload (no SDK bloat), mandatory <code>gzip -t</code> + SHA-256 verification, and automatic pre-restore snapshots.</p>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            <span>Multiplexed PTY &amp; Live Logs</span>
+          </div>
+          <p>Interactive Web PTY (<code>portable-pty</code>) and <code>docker logs -f</code> / <code>journalctl -f</code> multiplexed over the single outbound agent WebSocket.</p>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+            <span>Safe Pull + Official MCP</span>
+          </div>
+          <p>Enforces image age cooldown (24h default) + fail-closed Trivy CVE scan before pulling, plus <code>opsku-mcp</code> so AI agents inspect fleets safely.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="compare">
+    <div class="container">
+      <h2>OpsKu vs Komodo v2</h2>
+      <p class="sub">Focused on lightweight single-binary operations and production safety rather than PaaS bloat.</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Capability</th><th>OpsKu v0.1.3</th><th>Komodo v2</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Core Database</td><td class="yes">Native SQLite (single container)</td><td class="no">Requires MongoDB / FerretDB</td></tr>
+            <tr><td>Non-Docker Hosts (systemd / nftables)</td><td class="yes">First-class hybrid modules</td><td class="no">Docker-centric</td></tr>
+            <tr><td>Per-Node Deploy Concurrency Lock</td><td class="yes">Semaphore(1) + CONCURRENCY_BUSY</td><td class="no">Open feature gap</td></tr>
+            <tr><td>Pre-Deploy Compose Security Linter</td><td class="yes">Blocks public DB &amp; privileged</td><td class="no">Not built-in</td></tr>
+            <tr><td>Verified Backup + Pre-Restore Snapshot</td><td class="yes">gzip -t + SHA-256 + S3/R2 SigV4</td><td class="no">External scripts</td></tr>
+            <tr><td>Agent Self-Update</td><td class="yes">HTTPS + exact SHA-256 verified</td><td class="no">Manual / external</td></tr>
+            <tr><td>AI Coding Agent MCP Server</td><td class="yes">Official opsku-mcp (7 tools)</td><td class="no">Community / none</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section id="docs">
+    <div class="container">
+      <h2>Documentation &amp; Quickstart</h2>
+      <p class="sub">Everything needed to deploy Core, enroll x86_64/ARM64 agents, and connect AI agents over MCP.</p>
+
+      <div class="tabs">
+        <button class="tab active" onclick="showTab('t-core', this)">1. Run Core</button>
+        <button class="tab" onclick="showTab('t-agent', this)">2. Enroll Agent</button>
+        <button class="tab" onclick="showTab('t-mcp', this)">3. AI MCP Server</button>
+        <button class="tab" onclick="showTab('t-api', this)">4. API &amp; RPC Reference</button>
+      </div>
+
+      <div id="t-core" class="doc-pane active">
+        <p class="sub" style="margin-bottom:8px">Single container, SQLite persisted in <code>/data</code>, fail-closed loopback binding. Add <code>OPSKU_BASE_PATH=/opsku</code> if mounted under a subpath.</p>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <pre>docker run -d --name opsku-core \
+  -p 127.0.0.1:8090:8090 \
+  -v opsku_data:/data \
+  -e OPSKU_SIGNING_KEY="$(openssl rand -hex 32)" \
+  -e OPSKU_ADMIN_TOKEN="$(openssl rand -hex 24)" \
+  ghcr.io/busyra-tech/opsku-core:0.1.3</pre>
+        </div>
+      </div>
+
+      <div id="t-agent" class="doc-pane">
+        <p class="sub" style="margin-bottom:8px">Installs <code>opsku-agent</code> as a systemd service (auto-detects <code>x86_64</code> / <code>aarch64</code> and verifies <code>SHA256SUMS.txt</code>). Default capability is <code>observe</code> only.</p>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <pre>curl -fsSL https://github.com/busyra-tech/opsku/releases/download/v0.1.3/install-agent.sh -o install-agent.sh
+sudo bash install-agent.sh --release v0.1.3 https://busyratech.web.id/opsku &lt;ENROLLMENT_TOKEN&gt;</pre>
+        </div>
+        <p class="sub" style="margin:10px 0 6px">To opt into ops, compose deploys, or Web PTY on that VPS, edit <code>/etc/opsku-agent/agent.toml</code> locally and restart <code>opsku-agent.service</code>:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <pre>capabilities = ["observe", "ops", "deploy"] # add "shell" only if Web PTY is explicitly needed</pre>
+        </div>
+      </div>
+
+      <div id="t-mcp" class="doc-pane">
+        <p class="sub" style="margin-bottom:8px">Run <code>opsku-mcp</code> on your workstation so Hermes, Zed, Antigravity, or Claude Code can inspect fleets without raw SSH access:</p>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <pre>{
+  "mcpServers": {
+    "opsku": {
+      "command": "opsku-mcp",
+      "env": {
+        "OPSKU_CORE_URL": "https://busyratech.web.id/opsku",
+        "OPSKU_ADMIN_TOKEN": "YOUR_ADMIN_TOKEN"
+      }
+    }
+  }
+}</pre>
+        </div>
+        <p class="sub" style="margin:8px 0 0">Tools: <code>opsku_list_nodes</code>, <code>opsku_node_snapshot</code>, <code>opsku_docker_ps</code>, <code>opsku_docker_logs</code>, <code>opsku_compose_lint</code>, <code>opsku_backup_run</code> (dry-run default), <code>opsku_fw_allow_temp</code> (dry-run default).</p>
+      </div>
+
+      <div id="t-api" class="doc-pane">
+        <div class="code-wrap">
+          <pre>GET  /api/v1/health                  # unauthenticated liveness check
+GET  /metrics                        # Bearer-authenticated Prometheus metrics
+GET  /api/v1/nodes                   # list enrolled fleet nodes + latest metrics
+POST /api/v1/nodes                   # issue 10-minute single-use enrollment token
+POST /api/v1/nodes/{id}/rpc          # dispatch RPC (sys.snapshot, docker.ps, svc.list, docker.compose_apply, ...)
+WS   /api/v1/nodes/{id}/terminal     # multiplexed Web PTY (requires Capability::Shell)
+WS   /api/v1/nodes/{id}/logs/ws      # live docker/systemd log stream
+POST /api/v1/compose/lint            # static Compose Security Linter
+GET/POST /api/v1/backups/schedules   # automated backup schedules (gzip -t + SHA-256 + S3/R2)</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="security">
+    <div class="container">
+      <h2>Security Architecture</h2>
+      <p class="sub">Every trust boundary fails closed by construction.</p>
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-head"><span>1. Ed25519 Identity</span></div>
+          <p>Agents generate keys locally (<code>0600</code>), bind once via 10-minute token, and authenticate every WebSocket session with a fresh nonce signature.</p>
+        </div>
+        <div class="card">
+          <div class="card-head"><span>2. Local Capability Ceiling</span></div>
+          <p>Core can never escalate agent privileges. Even with admin access, <code>shell</code> and <code>deploy</code> fail closed unless enabled inside the VPS's own <code>agent.toml</code>.</p>
+        </div>
+        <div class="card">
+          <div class="card-head"><span>3. Prod Approval Guard</span></div>
+          <p>Destructive RPCs (<code>docker.compose_apply</code>, <code>backup.restore</code>, <code>fw.allow_temp</code>, <code>agent.self_update</code>) on <code>env=prod</code> return <code>HTTP 428</code> without an <code>approval_id</code>.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="container">
+    <span>OpsKu · Busyra Tech Open Source (Apache-2.0)</span>
+    <span><a href="https://github.com/busyra-tech/opsku" target="_blank" rel="noopener">github.com/busyra-tech/opsku</a> · <a href="https://busyratech.web.id/opsku">busyratech.web.id/opsku</a></span>
+  </footer>
+
+  <script>
+    function showTab(id, btn){
+      document.querySelectorAll('.doc-pane').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.getElementById(id).classList.add('active');
+      btn.classList.add('active');
+    }
+    function copyCode(btn){
+      const text = btn.nextElementSibling.innerText;
+      navigator.clipboard.writeText(text).then(() => {
+        btn.textContent = 'Copied';
+        setTimeout(() => btn.textContent = 'Copy', 1400);
+      });
+    }
+  </script>
+</body>
+</html>

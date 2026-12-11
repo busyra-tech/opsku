@@ -167,7 +167,7 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     Ok(pool)
 }
 
-pub fn build_router(state: AppState) -> Router {
+fn core_routes(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_ui))
         .route("/metrics", get(prometheus_metrics))
@@ -184,6 +184,22 @@ pub fn build_router(state: AppState) -> Router {
             get(list_backup_schedules).post(create_backup_schedule),
         )
         .with_state(state)
+}
+
+pub fn build_router(state: AppState) -> Router {
+    build_router_with_base(state, "")
+}
+
+pub fn build_router_with_base(state: AppState, base_path: &str) -> Router {
+    let trimmed = base_path.trim().trim_matches('/');
+    let root = core_routes(state.clone());
+    if trimmed.is_empty() {
+        return root;
+    }
+    let prefix = format!("/{trimmed}");
+    let slash_prefix = format!("{prefix}/");
+    root.nest(&prefix, core_routes(state))
+        .route(&slash_prefix, get(index_ui))
 }
 
 fn check_admin_auth(headers: &HeaderMap, expected: &str) -> bool {
